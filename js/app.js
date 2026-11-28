@@ -1,6 +1,7 @@
 const USER_TOKEN_KEY = "arcan_user_token";
 const ADMIN_TOKEN_KEY = "arcan_admin_token";
 const WA_POPUP_DISMISS_KEY = "arcan_wa_popup_dismissed_day";
+const OWNER_EMAIL = "noirlegengs@gmail.com";
 const NAME_CHANGE_PRICE_USD = 5.0;
 
 const DEFAULT_LEVELS = [
@@ -2165,6 +2166,11 @@ const App = {
   /* ================= LOGIN E HISTORIAL ================= */
   updateAuthButton() {
     const btn = document.getElementById("btn-auth");
+    const adminBtn = document.getElementById("btn-admin");
+    if (adminBtn) {
+      const isAdmin = this.currentUser?.role === "admin" || Boolean(this.adminToken);
+      adminBtn.classList.toggle("hidden", !isAdmin);
+    }
     if (!btn) return;
     if (this.currentUser) {
       const lvlIdx = Number(this.currentUser.level?.index ?? this.currentUser.level_index ?? 0);
@@ -2307,6 +2313,7 @@ const App = {
       this.adminToken = adminToken;
       sessionStorage.setItem(ADMIN_TOKEN_KEY, adminToken);
       this.closeModal("modal-admin-login");
+      this.updateAuthButton();
       this.switchView("admin");
       this.toast("Panel desbloqueado.");
     } catch (err) { this.toast(err.message); }
@@ -2315,6 +2322,7 @@ const App = {
   lockAdmin() {
     this.adminToken = null;
     sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+    this.updateAuthButton();
     this.switchView("store");
     this.toast("Panel bloqueado.");
   },
@@ -2374,6 +2382,7 @@ const App = {
     if (!u) return;
     this.editingAdminUser = {
       ...u,
+      role: u.role || "user",
       manual_level_index: u.manual_level_index === null || u.manual_level_index === undefined ? "" : String(u.manual_level_index)
     };
     this.renderAdminUserModal();
@@ -2385,12 +2394,21 @@ const App = {
     const box = document.getElementById("admin-user-content");
     if (!u || !box) return;
 
+    const isOwner = String(u.email || "").toLowerCase() === OWNER_EMAIL;
+
     box.innerHTML = `
       <h3>Gestionar Usuario</h3>
       <p class="muted" style="font-size:0.84rem;margin:4px 0 12px;">${this.esc(u.email)}</p>
 
       <label class="field-label">Nombre</label>
       <input class="input" value="${this.esc(u.name)}" oninput="App.editingAdminUser.name = this.value" />
+
+      <label class="field-label">Rol en la tienda</label>
+      <select class="input" onchange="App.editingAdminUser.role = this.value" ${isOwner ? "disabled" : ""}>
+        <option value="user" ${(u.role || "user") === "user" ? "selected" : ""}>Usuario normal</option>
+        <option value="admin" ${u.role === "admin" ? "selected" : ""}>Administrador</option>
+      </select>
+      ${isOwner ? `<p class="hint" style="margin-top:4px;color:var(--accent);">👑 Cuenta propietaria protegida: no se puede quitar el rol de Administrador.</p>` : ""}
 
       <label class="field-label">Nivel Manual (subir o bajar)</label>
       <select class="input" onchange="App.editingAdminUser.manual_level_index = this.value">
@@ -2412,13 +2430,15 @@ const App = {
       <label class="field-label">🎡 Giros Extra</label>
       <input type="number" min="0" class="input" value="${Number(u.extra_spins || 0)}" oninput="App.editingAdminUser.extra_spins = this.value" />
 
-      <label class="checkbox-card" style="margin-top:12px;">
-        <input type="checkbox" ${u.is_suspended ? "checked" : ""} onchange="App.editingAdminUser.is_suspended = this.checked ? 1 : 0" />
-        <span>🚫 Cuenta suspendida (bloquea inicio de sesión y recargas)</span>
-      </label>
+      ${!isOwner ? `
+        <label class="checkbox-card" style="margin-top:12px;">
+          <input type="checkbox" ${u.is_suspended ? "checked" : ""} onchange="App.editingAdminUser.is_suspended = this.checked ? 1 : 0" />
+          <span>🚫 Cuenta suspendida (bloquea inicio de sesión y recargas)</span>
+        </label>
+      ` : ""}
 
       <div class="checkout-actions" style="margin-top:16px;">
-        <button type="button" class="btn btn-danger btn-sm" onclick="App.deleteAdminUser('${u.id}')">🗑️ Eliminar Cuenta</button>
+        ${!isOwner ? `<button type="button" class="btn btn-danger btn-sm" onclick="App.deleteAdminUser('${u.id}')">🗑️ Eliminar Cuenta</button>` : `<span></span>`}
         <button type="button" class="btn btn-primary" onclick="App.saveAdminUser()">Guardar Cambios ✓</button>
       </div>
     `;
@@ -2427,17 +2447,20 @@ const App = {
   async saveAdminUser() {
     const u = this.editingAdminUser;
     if (!u) return;
+    const isOwner = String(u.email || "").toLowerCase() === OWNER_EMAIL;
+
     try {
       await this.api(`admin/users/${u.id}`, {
         method: "PATCH",
         token: this.adminToken,
         body: {
           name: u.name,
+          role: isOwner ? "admin" : (u.role || "user"),
           manual_level_index: u.manual_level_index === "" ? null : parseInt(u.manual_level_index, 10),
           arcoins: parseInt(u.arcoins, 10) || 0,
           recharge_tickets: parseInt(u.recharge_tickets, 10) || 0,
           extra_spins: parseInt(u.extra_spins, 10) || 0,
-          is_suspended: Boolean(u.is_suspended)
+          is_suspended: isOwner ? false : Boolean(u.is_suspended)
         }
       });
       this.closeModal("modal-admin-user");
@@ -2447,6 +2470,10 @@ const App = {
   },
 
   async deleteAdminUser(userId) {
+    const target = this.adminUsers.find(x => x.id === userId);
+    if (String(target?.email || "").toLowerCase() === OWNER_EMAIL) {
+      return this.toast("No se puede eliminar la cuenta propietaria.");
+    }
     if (!confirm("¿Seguro que deseas ELIMINAR permanentemente esta cuenta de ArcanStore?")) return;
     try {
       await this.api(`admin/users/${userId}`, { method: "DELETE", token: this.adminToken });
@@ -2574,6 +2601,7 @@ const App = {
               <div>
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <strong>${this.esc(u.name)}</strong>
+                  ${u.role === "admin" ? `<span class="badge">👑 Admin</span>` : ""}
                   ${this.renderLevelBadge(Number(u.level_index || 0), true)}
                   ${u.manual_level_index !== null && u.manual_level_index !== undefined ? `<span class="badge">Manual</span>` : ""}
                   ${u.is_suspended ? `<span class="status-pill status-Rechazado">Suspendido</span>` : ""}
