@@ -1,3 +1,5 @@
+const OWNER_EMAIL = "noirlegengs@gmail.com";
+
 const DEFAULT_WHEEL = {
   enabled: true,
   ticketCost: 200,
@@ -321,7 +323,6 @@ async function syncUserLevel(env, userRow, notifyDrop = false) {
   const completedCount = Number(countRow?.count || 0);
   const baseIndex = getBaseLevelIndex(completedCount);
 
-  // Si el admin fijó un nivel manual, respetarlo siempre
   if (userRow.manual_level_index !== null && userRow.manual_level_index !== undefined) {
     const manualIdx = Math.max(0, Math.min(LEVELS.length - 1, Number(userRow.manual_level_index)));
     if (Number(userRow.level_index || 0) !== manualIdx) {
@@ -617,12 +618,17 @@ async function getUserById(env, id, includeLevelSync = true) {
       COALESCE(extra_spins, 0) AS extra_spins,
       COALESCE(is_suspended, 0) AS is_suspended,
       manual_level_index,
+      COALESCE(role, 'user') AS role,
       created_at
     FROM users
     WHERE id = ?
   `).bind(id).first();
 
   if (!row) return null;
+  if (String(row.email || "").toLowerCase() === OWNER_EMAIL) {
+    row.role = "admin";
+    row.is_suspended = 0;
+  }
   if (!includeLevelSync) return row;
   return await syncUserLevel(env, row, true);
 }
@@ -1092,7 +1098,6 @@ export async function onRequest(context) {
       let nextExtra = Number(user.extra_spins || 0);
       let nextLastSpin = user.last_wheel_spin_at;
 
-      // Consumir giro diario primero; si ya lo usó, consumir un giro extra
       if (avail.dailyAvailable) {
         nextLastSpin = new Date().toISOString();
       } else {
@@ -1217,9 +1222,10 @@ export async function onRequest(context) {
 
       const id = "usr_" + crypto.randomUUID();
       const passwordHash = await hashPassword(password);
+      const initialRole = cleanEmail === OWNER_EMAIL ? "admin" : "user";
       await env.DB.prepare(
-        "INSERT INTO users (id, name, email, password_hash, avatar_url, bio, gender, birthday, age, level_index, level_penalty, arcoins, recharge_tickets, extra_spins, is_suspended) VALUES (?, ?, ?, ?, '', '', '', '', NULL, 0, 0, 0, 0, 0, 0)"
-      ).bind(id, cleanName, cleanEmail, passwordHash).run();
+        "INSERT INTO users (id, name, email, password_hash, avatar_url, bio, gender, birthday, age, level_index, level_penalty, arcoins, recharge_tickets, extra_spins, is_suspended, role) VALUES (?, ?, ?, ?, '', '', '', '', NULL, 0, 0, 0, 0, 0, 0, ?)"
+      ).bind(id, cleanName, cleanEmail, passwordHash, initialRole).run();
 
       const user = await getUserById(env, id);
       const token = await signJwt({ sub: id, name: cleanName, email: cleanEmail, role: "user" }, secret);
@@ -1234,7 +1240,7 @@ export async function onRequest(context) {
       if (!row || !(await verifyPassword(password || "", row.password_hash))) {
         return json({ error: "Correo o contraseña incorrectos." }, 401);
       }
-      if (row.is_suspended) {
+      if (row.is_suspended && cleanEmail !== OWNER_EMAIL) {
         return json({ error: "Tu cuenta ha sido suspendida. Contáctanos por WhatsApp." }, 403);
       }
 
@@ -1928,7 +1934,7 @@ export async function onRequest(context) {
         return json({ ok: true });
       }
 
-      /* GESTIÓN DE USUARIOS (BUSCADOR, NIVEL MANUAL, ARCCOINS, SUSPENDER, ELIMINAR) */
+      /* GESTIÓN DE USUARIOS (BUSCADOR, ROL ADMIN, NIVEL MANUAL, ARCCOINS, SUSPENDER, ELIMINAR) */
       if (method === "GET" && path === "admin/users") {
         const url = new URL(request.url);
         const q = (url.searchParams.get("q") || "").trim().toLowerCase();
@@ -1941,6 +1947,7 @@ export async function onRequest(context) {
               COALESCE(level_index, 0) AS level_index, manual_level_index,
               COALESCE(arcoins, 0) AS arcoins, COALESCE(recharge_tickets, 0) AS recharge_tickets,
               COALESCE(extra_spins, 0) AS extra_spins, COALESCE(is_suspended, 0) AS is_suspended,
+              COALESCE(role, 'user') AS role,
               created_at
             FROM users
             WHERE LOWER(name) LIKE ? OR LOWER(email) LIKE ?
@@ -1953,6 +1960,7 @@ export async function onRequest(context) {
               COALESCE(level_index, 0) AS level_index, manual_level_index,
               COALESCE(arcoins, 0) AS arcoins, COALESCE(recharge_tickets, 0) AS recharge_tickets,
               COALESCE(extra_spins, 0) AS extra_spins, COALESCE(is_suspended, 0) AS is_suspended,
+              COALESCE(role, 'user') AS role,
               created_at
             FROM users
             ORDER BY created_at DESC LIMIT 80
@@ -1969,12 +1977,22 @@ export async function onRequest(context) {
         const existing = await getUserById(env, userId, false);
         if (!existing) return json({ error: "Usuario no encontrado." }, 404);
 
+        const isOwner = String(existing.email || "").toLowerCase() === OWNER_EMAIL;
+
+        if (isOwner && body.role === "user") {
+          return json({ error: "No se puede quitar el rol de administrador al propietario principal." }, 403);
+        }
+        if (isOwner && body.is_suspended) {
+          return json({ error: "No se puede suspender la cuenta del propietario principal." }, 403);
+        }
+
         const nextName = body.name !== undefined ? String(body.name).trim().slice(0, 32) : existing.name;
         const nextBio = body.bio !== undefined ? String(body.bio).trim().slice(0, 240) : existing.bio;
         const nextCoins = body.arcoins !== undefined ? Math.max(0, parseInt(body.arcoins, 10) || 0) : Number(existing.arcoins || 0);
         const nextTickets = body.recharge_tickets !== undefined ? Math.max(0, parseInt(body.recharge_tickets, 10) || 0) : Number(existing.recharge_tickets || 0);
         const nextExtra = body.extra_spins !== undefined ? Math.max(0, parseInt(body.extra_spins, 10) || 0) : Number(existing.extra_spins || 0);
-        const nextSuspended = body.is_suspended !== undefined ? (body.is_suspended ? 1 : 0) : Number(existing.is_suspended || 0);
+        const nextSuspended = isOwner ? 0 : (body.is_suspended !== undefined ? (body.is_suspended ? 1 : 0) : Number(existing.is_suspended || 0));
+        const nextRole = isOwner ? "admin" : (body.role === "admin" ? "admin" : body.role === "user" ? "user" : (existing.role || "user"));
 
         let nextManualLevel = existing.manual_level_index;
         let nextLevelIndex = Number(existing.level_index || 0);
@@ -1992,11 +2010,11 @@ export async function onRequest(context) {
         await env.DB.prepare(`
           UPDATE users
           SET name = ?, bio = ?, arcoins = ?, recharge_tickets = ?, extra_spins = ?,
-              is_suspended = ?, manual_level_index = ?, level_index = ?
+              is_suspended = ?, manual_level_index = ?, level_index = ?, role = ?
           WHERE id = ?
         `).bind(
           nextName, nextBio, nextCoins, nextTickets, nextExtra,
-          nextSuspended, nextManualLevel, nextLevelIndex, userId
+          nextSuspended, nextManualLevel, nextLevelIndex, nextRole, userId
         ).run();
 
         const updated = await getUserById(env, userId, true);
@@ -2013,6 +2031,11 @@ export async function onRequest(context) {
 
       if (method === "DELETE" && segments[0] === "admin" && segments[1] === "users" && segments[2]) {
         const userId = segments[2];
+        const existing = await getUserById(env, userId, false);
+        if (existing && String(existing.email || "").toLowerCase() === OWNER_EMAIL) {
+          return json({ error: "No se puede eliminar la cuenta del propietario principal." }, 403);
+        }
+
         await env.DB.prepare("DELETE FROM notifications WHERE user_id = ?").bind(userId).run();
         await env.DB.prepare("DELETE FROM news_reactions WHERE user_id = ?").bind(userId).run();
         await env.DB.prepare("DELETE FROM comment_reactions WHERE user_id = ?").bind(userId).run();
