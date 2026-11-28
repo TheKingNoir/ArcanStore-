@@ -47,6 +47,7 @@
 
       <nav class="nav-links">
         <button class="nav-btn active" data-view="store" onclick="App.switchView('store')">Tienda</button>
+        <button class="nav-btn" data-view="wheel" onclick="App.switchView('wheel')">🎡 Ruleta</button>
         <button class="nav-btn" data-view="news" onclick="App.switchView('news')">Noticias</button>
         <button class="nav-btn" data-view="history" onclick="App.switchView('history')">Mis Recargas</button>
         <button class="nav-btn" data-view="profile" onclick="App.switchView('profile')">Mi Perfil</button>
@@ -83,7 +84,19 @@
       </div>
     </section>
 
-    <!-- VISTA 2: NOTICIAS Y ANUNCIOS (PÚBLICA + TIEMPO REAL) -->
+    <!-- VISTA 1.5: RULETA DIARIA DE ARCCOINS -->
+    <section id="view-wheel" class="view">
+      <div class="section-header">
+        <div>
+          <h2>🎡 Ruleta Diaria ArcCoins</h2>
+          <p class="muted">Gira una vez al día para ganar ArcCoins, giros extra o un Ticket de recarga gratis.</p>
+        </div>
+        <button class="btn btn-outline" onclick="App.switchView('store')">← Volver a la tienda</button>
+      </div>
+      <div id="wheel-container" class="wheel-layout"></div>
+    </section>
+
+    <!-- VISTA 2: NOTICIAS Y ANUNCIOS -->
     <section id="view-news" class="view">
       <div class="section-header">
         <div>
@@ -139,6 +152,8 @@
 
       <div class="admin-tabs">
         <button class="tab-btn active" data-tab="games" onclick="App.switchAdminTab('games')">Juegos y Paquetes</button>
+        <button class="tab-btn" data-tab="users" onclick="App.switchAdminTab('users')">Usuarios</button>
+        <button class="tab-btn" data-tab="wheel" onclick="App.switchAdminTab('wheel')">Ruleta y Canal WA</button>
         <button class="tab-btn" data-tab="news" onclick="App.switchAdminTab('news')">Noticias</button>
         <button class="tab-btn" data-tab="payments" onclick="App.switchAdminTab('payments')">Pagos y Tasa</button>
         <button class="tab-btn" data-tab="promos" onclick="App.switchAdminTab('promos')">Códigos / Referidos</button>
@@ -169,6 +184,30 @@
       </div>
 
       <div id="checkout-body" class="checkout-body"></div>
+    </div>
+  </div>
+
+  <!-- MODAL: RECLAMAR TICKET DE RECARGA GRATIS -->
+  <div id="modal-claim-ticket" class="modal-backdrop">
+    <div class="modal glass small-modal">
+      <button class="modal-close" onclick="App.closeModal('modal-claim-ticket')">✕</button>
+      <div id="claim-ticket-content"></div>
+    </div>
+  </div>
+
+  <!-- MODAL: ANUNCIO FLOTANTE CANAL DE WHATSAPP -->
+  <div id="modal-wa-channel" class="modal-backdrop">
+    <div class="modal glass small-modal wa-channel-modal">
+      <button class="modal-close" onclick="App.dismissWaPopup()">✕</button>
+      <div id="wa-channel-content"></div>
+    </div>
+  </div>
+
+  <!-- MODAL: EDITAR USUARIO (ADMIN) -->
+  <div id="modal-admin-user" class="modal-backdrop">
+    <div class="modal glass small-modal">
+      <button class="modal-close" onclick="App.closeModal('modal-admin-user')">✕</button>
+      <div id="admin-user-content"></div>
     </div>
   </div>
 
@@ -281,7 +320,7 @@
     <div class="support-quick-row">
       <button type="button" class="support-quick-btn" onclick="App.sendQuickSupport('¿Cómo hago una recarga paso a paso?')">¿Cómo recargo?</button>
       <button type="button" class="support-quick-btn" onclick="App.sendQuickSupport('¿Cuál es la tasa del día y métodos de pago?')">Tasa y pagos</button>
-      <button type="button" class="support-quick-btn" onclick="App.sendQuickSupport('¿Cómo funciona el sistema de niveles y los 20 días?')">Niveles</button>
+      <button type="button" class="support-quick-btn" onclick="App.sendQuickSupport('¿Cómo funciona la ruleta de ArcCoins?')">Ruleta</button>
     </div>
 
     <div id="support-chat-messages" class="support-messages"></div>
