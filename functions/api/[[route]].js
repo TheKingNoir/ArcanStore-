@@ -1,3 +1,25 @@
+const DEFAULT_WHEEL = {
+  enabled: true,
+  ticketCost: 200,
+  ticketRewardLabel: "Recarga de 100 Diamantes (o equivalente)",
+  prizes: [
+    { id: "p1", label: "5 ArcCoins", type: "coins", value: 5, weight: 32, color: "#0ea5e9" },
+    { id: "p2", label: "10 ArcCoins", type: "coins", value: 10, weight: 28, color: "#6366f1" },
+    { id: "p3", label: "15 ArcCoins", type: "coins", value: 15, weight: 18, color: "#8b5cf6" },
+    { id: "p4", label: "Giro Extra", type: "extra_spin", value: 1, weight: 12, color: "#10b981" },
+    { id: "p5", label: "20 ArcCoins", type: "coins", value: 20, weight: 9, color: "#f59e0b" },
+    { id: "p6", label: "Ticket de Recarga", type: "ticket", value: 1, weight: 1, color: "#ec4899" }
+  ]
+};
+
+const DEFAULT_WA_POPUP = {
+  enabled: true,
+  title: "¡Únete a nuestro Canal de WhatsApp!",
+  message: "Entérate primero de ofertas relámpago, sorteos de diamantes y la tasa del día en ArcanStore.",
+  buttonText: "Seguir Canal",
+  url: "https://whatsapp.com/channel/"
+};
+
 const DEFAULT_STORE = {
   config: {
     storeName: "ArcanStore",
@@ -6,7 +28,9 @@ const DEFAULT_STORE = {
     backgroundUrl: "https://images.unsplash.com/photo-1542751371-adc38448a05e?auto=format&fit=crop&w=1600&q=80",
     overlayOpacity: 0.82,
     bgBlur: 4,
-    accentColor: "#00e5ff"
+    accentColor: "#00e5ff",
+    wheel: DEFAULT_WHEEL,
+    whatsappChannelPopup: DEFAULT_WA_POPUP
   },
   backgroundPresets: [
     { name: "Cyber Arena", url: "https://images.unsplash.com/photo-1542751371-adc38448a05e?auto=format&fit=crop&w=1600&q=80" },
@@ -129,6 +153,7 @@ const NAME_CHANGE_PRICE_USD = 5.0;
 const LEVEL_RECOVERY_MIN_USD = 5.0;
 const DECAY_DAYS = 20;
 const DECAY_MS = DECAY_DAYS * 24 * 60 * 60 * 1000;
+const WHEEL_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 const ALLOWED_EMOJIS = ["🔥", "❤️", "🎮", "😮", "👍", "😂"];
 const COMMENT_EMOJIS = ["❤️", "🔥", "😂", "😮", "👍"];
@@ -244,7 +269,7 @@ function calculateAgeFromBirthday(birthday) {
   return age >= 10 && age <= 120 ? age : null;
 }
 
-/* ================= SISTEMA DE NIVELES (20 DÍAS INACTIVIDAD + RECUPERACIÓN $5) ================= */
+/* ================= SISTEMA DE NIVELES (SOPORTA NIVEL MANUAL DESDE ADMIN) ================= */
 function getBaseLevelIndex(completedRecharges) {
   let idx = 0;
   for (const lvl of LEVELS) {
@@ -253,7 +278,7 @@ function getBaseLevelIndex(completedRecharges) {
   return idx;
 }
 
-function buildLevelPayload(effectiveIndex, baseIndex, completedRecharges, lastActivityIso = null) {
+function buildLevelPayload(effectiveIndex, baseIndex, completedRecharges, lastActivityIso = null, isManual = false) {
   const safeIdx = Math.max(0, Math.min(LEVELS.length - 1, Number(effectiveIndex || 0)));
   const safeBase = Math.max(0, Math.min(LEVELS.length - 1, Number(baseIndex ?? safeIdx)));
   const current = LEVELS[safeIdx];
@@ -261,7 +286,7 @@ function buildLevelPayload(effectiveIndex, baseIndex, completedRecharges, lastAc
   const nextLvl = LEVELS[safeBase + 1] || null;
 
   let daysUntilDecay = null;
-  if (safeIdx > 0 && lastActivityIso) {
+  if (!isManual && safeIdx > 0 && lastActivityIso) {
     const anchorMs = Date.parse(lastActivityIso);
     if (!Number.isNaN(anchorMs)) {
       const remainingMs = DECAY_MS - (Date.now() - anchorMs);
@@ -280,7 +305,8 @@ function buildLevelPayload(effectiveIndex, baseIndex, completedRecharges, lastAc
     baseName: baseLvl.name,
     nextTarget: nextLvl ? nextLvl.min : null,
     nextName: nextLvl ? nextLvl.name : null,
-    isPenalized: safeIdx < baseLvl.index,
+    isPenalized: !isManual && safeIdx < baseLvl.index,
+    isManual,
     recoveryMinUsd: LEVEL_RECOVERY_MIN_USD,
     daysUntilDecay
   };
@@ -294,6 +320,20 @@ async function syncUserLevel(env, userRow, notifyDrop = false) {
   ).bind(userRow.id).first();
   const completedCount = Number(countRow?.count || 0);
   const baseIndex = getBaseLevelIndex(completedCount);
+
+  // Si el admin fijó un nivel manual, respetarlo siempre
+  if (userRow.manual_level_index !== null && userRow.manual_level_index !== undefined) {
+    const manualIdx = Math.max(0, Math.min(LEVELS.length - 1, Number(userRow.manual_level_index)));
+    if (Number(userRow.level_index || 0) !== manualIdx) {
+      await env.DB.prepare("UPDATE users SET level_index = ? WHERE id = ?")
+        .bind(manualIdx, userRow.id).run();
+    }
+    return {
+      ...userRow,
+      level_index: manualIdx,
+      level: buildLevelPayload(manualIdx, manualIdx, completedCount, null, true)
+    };
+  }
 
   let penalty = Math.max(0, Number(userRow.level_penalty || 0));
   let lastRechargeAt = userRow.last_recharge_at || null;
@@ -359,16 +399,28 @@ async function syncUserLevel(env, userRow, notifyDrop = false) {
     level_penalty: penalty,
     last_recharge_at: lastRechargeAt,
     last_decay_at: lastDecayAt,
-    level: buildLevelPayload(effectiveIndex, baseIndex, completedCount, lastDecayAt || lastRechargeAt)
+    level: buildLevelPayload(effectiveIndex, baseIndex, completedCount, lastDecayAt || lastRechargeAt, false)
   };
 }
 
 async function handleOrderCompletionLevel(env, order, newStatus, prevStatus) {
   const rawUser = await env.DB.prepare(`
-    SELECT id, name, level_index, level_penalty, last_recharge_at, last_decay_at
+    SELECT id, name, level_index, level_penalty, last_recharge_at, last_decay_at, manual_level_index
     FROM users WHERE id = ?
   `).bind(order.user_id).first();
   if (!rawUser) return;
+
+  if (rawUser.manual_level_index !== null && rawUser.manual_level_index !== undefined) {
+    if (newStatus === "Completado" && prevStatus !== "Completado") {
+      await createAndPushNotification(env, {
+        userId: order.user_id,
+        type: "order",
+        actorName: "ArcanStore",
+        message: `Tu recarga ${order.code} (${order.game_name} — ${order.package_name}) fue marcada como Completada.`
+      });
+    }
+    return;
+  }
 
   const syncedBefore = await syncUserLevel(env, rawUser, false);
   const prevLevel = syncedBefore.level_index;
@@ -402,7 +454,7 @@ async function handleOrderCompletionLevel(env, order, newStatus, prevStatus) {
     "UPDATE users SET level_index = ?, level_penalty = ?, last_recharge_at = ?, last_decay_at = ? WHERE id = ?"
   ).bind(nextEffective, nextPenalty, nextLastRecharge, nextLastDecay, order.user_id).run();
 
-  const levelObj = buildLevelPayload(nextEffective, baseIndex, completedCount, nextLastDecay || nextLastRecharge);
+  const levelObj = buildLevelPayload(nextEffective, baseIndex, completedCount, nextLastDecay || nextLastRecharge, false);
 
   if (newStatus === "Completado" && prevStatus !== "Completado") {
     if (recovered && nextEffective > prevLevel) {
@@ -436,6 +488,41 @@ async function handleOrderCompletionLevel(env, order, newStatus, prevStatus) {
       event: { type: "level_updated", userId: order.user_id, level: levelObj }
     });
   }
+}
+
+/* ================= RULETA DE ARCCOINS ================= */
+function getWheelAvailability(user) {
+  const extraSpins = Math.max(0, Number(user.extra_spins || 0));
+  const lastMs = user.last_wheel_spin_at ? Date.parse(user.last_wheel_spin_at) : NaN;
+  const nowMs = Date.now();
+  const dailyAvailable = Number.isNaN(lastMs) || (nowMs - lastMs >= WHEEL_COOLDOWN_MS);
+  const nextSpinAt = dailyAvailable ? null : new Date(lastMs + WHEEL_COOLDOWN_MS).toISOString();
+
+  return {
+    canSpin: dailyAvailable || extraSpins > 0,
+    dailyAvailable,
+    extraSpins,
+    nextSpinAt
+  };
+}
+
+function pickWeightedPrize(prizes) {
+  const valid = (Array.isArray(prizes) ? prizes : []).filter(p => Number(p.weight) > 0);
+  if (!valid.length) return { prize: DEFAULT_WHEEL.prizes[0], index: 0 };
+
+  const totalWeight = valid.reduce((sum, p) => sum + Number(p.weight), 0);
+  const randBytes = new Uint32Array(1);
+  crypto.getRandomValues(randBytes);
+  let r = (randBytes[0] / 4294967296) * totalWeight;
+
+  for (let i = 0; i < valid.length; i++) {
+    r -= Number(valid[i].weight);
+    if (r <= 0) {
+      const origIndex = prizes.findIndex(x => x.id === valid[i].id);
+      return { prize: valid[i], index: origIndex >= 0 ? origIndex : i };
+    }
+  }
+  return { prize: valid[0], index: 0 };
 }
 
 /* ================= PROMO / REFERIDOS ================= */
@@ -491,15 +578,19 @@ async function broadcastRealtime(env, payload) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     });
-  } catch {
-    // Nunca rompe la petición HTTP si el socket falla
-  }
+  } catch {}
 }
 
 /* ================= HELPERS D1 ================= */
 async function getStoreData(env) {
   const row = await env.DB.prepare("SELECT value FROM store_state WHERE key = 'store_data'").first();
-  if (row?.value) return JSON.parse(row.value);
+  if (row?.value) {
+    const parsed = JSON.parse(row.value);
+    if (!parsed.config) parsed.config = {};
+    if (!parsed.config.wheel) parsed.config.wheel = structuredClone(DEFAULT_WHEEL);
+    if (!parsed.config.whatsappChannelPopup) parsed.config.whatsappChannelPopup = structuredClone(DEFAULT_WA_POPUP);
+    return parsed;
+  }
 
   await env.DB.prepare("INSERT OR REPLACE INTO store_state (key, value) VALUES ('store_data', ?)")
     .bind(JSON.stringify(DEFAULT_STORE))
@@ -520,6 +611,12 @@ async function getUserById(env, id, includeLevelSync = true) {
       COALESCE(level_penalty, 0) AS level_penalty,
       last_recharge_at,
       last_decay_at,
+      COALESCE(arcoins, 0) AS arcoins,
+      COALESCE(recharge_tickets, 0) AS recharge_tickets,
+      last_wheel_spin_at,
+      COALESCE(extra_spins, 0) AS extra_spins,
+      COALESCE(is_suspended, 0) AS is_suspended,
+      manual_level_index,
       created_at
     FROM users
     WHERE id = ?
@@ -606,17 +703,9 @@ async function createAndPushNotification(env, {
   `).bind(id, userId, type, actorId, actorName, actorAvatar, newsId, commentId, message, createdAt).run();
 
   const notification = {
-    id,
-    user_id: userId,
-    type,
-    actor_id: actorId,
-    actor_name: actorName,
-    actor_avatar: actorAvatar,
-    news_id: newsId,
-    comment_id: commentId,
-    message,
-    is_read: 0,
-    created_at: createdAt
+    id, user_id: userId, type, actor_id: actorId, actor_name: actorName,
+    actor_avatar: actorAvatar, news_id: newsId, comment_id: commentId,
+    message, is_read: 0, created_at: createdAt
   };
 
   await broadcastRealtime(env, {
@@ -691,9 +780,7 @@ async function saveIdCheckCache(env, cacheKey, username, extra, now) {
         extra_info = excluded.extra_info,
         updated_at = excluded.updated_at
     `).bind(cacheKey, username, JSON.stringify(extra || {}), now).run();
-  } catch {
-    // No rompe la respuesta si falla el guardado en caché
-  }
+  } catch {}
 }
 
 async function handleVerifyGameId(request, env) {
@@ -718,7 +805,6 @@ async function handleVerifyGameId(request, env) {
   const cacheKey = `${game}:${id.toLowerCase()}:${server.toLowerCase()}`;
   const now = Date.now();
 
-  // 1. Buscar primero en caché D1 (24 horas)
   if (env.DB) {
     const cached = await env.DB.prepare(
       "SELECT username, extra_info, updated_at FROM id_check_cache WHERE cache_key = ?"
@@ -734,7 +820,6 @@ async function handleVerifyGameId(request, env) {
     }
   }
 
-  // 2. Roblox vía API oficial gratuita
   if (game === "roblox") {
     const isNumeric = /^\d+$/.test(id);
     let username = null;
@@ -777,7 +862,6 @@ async function handleVerifyGameId(request, env) {
     return json({ ok: true, cached: false, username, extra });
   }
 
-  // 3. Resto de juegos vía RapidAPI (NeferByte)
   if (!env.RAPIDAPI_KEY) {
     return json({ ok: false, error: "Falta configurar RAPIDAPI_KEY en Cloudflare." }, 503);
   }
@@ -899,13 +983,9 @@ export async function onRequest(context) {
         `REGLAS Y DATOS ACTUALES DE LA TIENDA:`,
         `- Tasa del día: 1 USD = ${bsRate.toFixed(2)} Bs.`,
         `- Métodos de pago activos: ${activePayments || "Pago Móvil, Binance, PayPal, Zinli"}.`,
-        `- Pasos para recargar: 1) Iniciar sesión o registrarse, 2) Elegir juego y colocar ID, 3) Seleccionar paquete, 4) Elegir método de pago (puede aplicar un código de descuento/referido si tiene), subir captura del comprobante y referencia, 5) Enviar los datos a WhatsApp.`,
-        `- Cambio de nombre de perfil: cuesta $${NAME_CHANGE_PRICE_USD.toFixed(2)} USD (o su equivalente en Bs a la tasa del día) desde la pestaña Mi Perfil; cambiar foto, bio, género, cumpleaños y edad es gratis.`,
-        `- Sistema de niveles por recargas completadas: Bronce (0-49), Hierro (50-99), Plata (100-149), Oro (150-199), Esmeralda (200-249), Diamante (250-299), Rubí (300+). Cada nivel otorga insignia y marco exclusivo de perfil.`,
-        `- Inactividad de niveles: si pasas ${DECAY_DAYS} días sin recargar bajas 1 nivel, y lo recuperas completo haciendo una recarga completada de mínimo $${LEVEL_RECOVERY_MIN_USD.toFixed(2)} USD.`,
-        `- WhatsApp oficial de soporte humano: https://wa.me/${waPhone} (útil si el cliente tiene un reclamo de pago, pedido demorado o problema técnico).`,
-        `- CATÁLOGO ACTUAL:\n${catalogSummary}`,
-        `- Nunca inventes precios, códigos de descuento ni prometas reembolsos automáticos. Si el cliente pregunta por el estado específico de un pago o tiene un problema real con una transferencia, indícale amablemente que escriba al WhatsApp oficial.`
+        `- Ruleta diaria: los clientes pueden girar la ruleta 1 vez cada 24h para ganar ArcCoins o un Ticket de recarga gratis. Al juntar ${store.config.wheel?.ticketCost || 200} ArcCoins pueden canjearlos por 1 Ticket de recarga.`,
+        `- WhatsApp oficial de soporte humano: https://wa.me/${waPhone}`,
+        `- CATÁLOGO ACTUAL:\n${catalogSummary}`
       ].join("\n");
 
       const messages = [{ role: "system", content: systemPrompt }];
@@ -936,7 +1016,7 @@ export async function onRequest(context) {
       }
     }
 
-    /* 2.6 VALIDAR CÓDIGO DE DESCUENTO / REFERIDO EN CHECKOUT (SIN EXPONER CONTEOS) */
+    /* 2.6 VALIDAR CÓDIGO DE DESCUENTO / REFERIDO */
     if (method === "POST" && path === "promo/validate") {
       const body = await request.json().catch(() => ({}));
       const store = await getStoreData(env);
@@ -965,6 +1045,164 @@ export async function onRequest(context) {
       return await handleVerifyGameId(request, env);
     }
 
+    /* 2.8 RULETA DIARIA DE ARCCOINS Y CANJE DE TICKETS */
+    if (method === "GET" && path === "wheel/status") {
+      const payload = await verifyJwt(getBearer(request), secret);
+      if (!payload || payload.role !== "user") return json({ error: "Inicia sesión para usar la ruleta." }, 401);
+
+      const user = await getUserById(env, payload.sub, false);
+      if (!user) return json({ error: "Usuario no encontrado." }, 404);
+      if (user.is_suspended) return json({ error: "Tu cuenta está suspendida." }, 403);
+
+      const { results: redemptions } = await env.DB.prepare(
+        "SELECT * FROM ticket_redemptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 20"
+      ).bind(payload.sub).all();
+
+      return json({
+        arcoins: Number(user.arcoins || 0),
+        recharge_tickets: Number(user.recharge_tickets || 0),
+        ...getWheelAvailability(user),
+        redemptions: redemptions || []
+      });
+    }
+
+    if (method === "POST" && path === "wheel/spin") {
+      const payload = await verifyJwt(getBearer(request), secret);
+      if (!payload || payload.role !== "user") return json({ error: "Inicia sesión para girar la ruleta." }, 401);
+
+      const user = await getUserById(env, payload.sub, false);
+      if (!user) return json({ error: "Usuario no encontrado." }, 404);
+      if (user.is_suspended) return json({ error: "Tu cuenta está suspendida." }, 403);
+
+      const store = await getStoreData(env);
+      const wheelCfg = store.config.wheel || DEFAULT_WHEEL;
+      if (wheelCfg.enabled === false) {
+        return json({ error: "La ruleta está temporalmente desactivada." }, 400);
+      }
+
+      const avail = getWheelAvailability(user);
+      if (!avail.canSpin) {
+        return json({ error: "Ya usaste tu giro diario. Vuelve en unas horas.", nextSpinAt: avail.nextSpinAt }, 429);
+      }
+
+      const { prize, index: prizeIndex } = pickWeightedPrize(wheelCfg.prizes || DEFAULT_WHEEL.prizes);
+
+      let nextCoins = Number(user.arcoins || 0);
+      let nextTickets = Number(user.recharge_tickets || 0);
+      let nextExtra = Number(user.extra_spins || 0);
+      let nextLastSpin = user.last_wheel_spin_at;
+
+      // Consumir giro diario primero; si ya lo usó, consumir un giro extra
+      if (avail.dailyAvailable) {
+        nextLastSpin = new Date().toISOString();
+      } else {
+        nextExtra = Math.max(0, nextExtra - 1);
+      }
+
+      if (prize.type === "coins") {
+        nextCoins += Math.max(0, Number(prize.value || 0));
+      } else if (prize.type === "extra_spin") {
+        nextExtra += Math.max(1, Number(prize.value || 1));
+      } else if (prize.type === "ticket") {
+        nextTickets += Math.max(1, Number(prize.value || 1));
+      }
+
+      await env.DB.prepare(
+        "UPDATE users SET arcoins = ?, recharge_tickets = ?, extra_spins = ?, last_wheel_spin_at = ? WHERE id = ?"
+      ).bind(nextCoins, nextTickets, nextExtra, nextLastSpin, payload.sub).run();
+
+      const updatedUser = await getUserById(env, payload.sub, false);
+      return json({
+        ok: true,
+        prize,
+        prizeIndex,
+        arcoins: nextCoins,
+        recharge_tickets: nextTickets,
+        ...getWheelAvailability(updatedUser)
+      });
+    }
+
+    if (method === "POST" && path === "wheel/exchange") {
+      const payload = await verifyJwt(getBearer(request), secret);
+      if (!payload || payload.role !== "user") return json({ error: "Inicia sesión para canjear." }, 401);
+
+      const user = await getUserById(env, payload.sub, false);
+      if (!user) return json({ error: "Usuario no encontrado." }, 404);
+      if (user.is_suspended) return json({ error: "Tu cuenta está suspendida." }, 403);
+
+      const store = await getStoreData(env);
+      const ticketCost = Math.max(1, Number(store.config.wheel?.ticketCost || 200));
+      const currentCoins = Number(user.arcoins || 0);
+
+      if (currentCoins < ticketCost) {
+        return json({ error: `Necesitas ${ticketCost} ArcCoins para canjear un ticket (tienes ${currentCoins}).` }, 400);
+      }
+
+      const nextCoins = currentCoins - ticketCost;
+      const nextTickets = Number(user.recharge_tickets || 0) + 1;
+
+      await env.DB.prepare(
+        "UPDATE users SET arcoins = ?, recharge_tickets = ? WHERE id = ?"
+      ).bind(nextCoins, nextTickets, payload.sub).run();
+
+      return json({ ok: true, arcoins: nextCoins, recharge_tickets: nextTickets });
+    }
+
+    if (method === "POST" && path === "wheel/claim-ticket") {
+      const payload = await verifyJwt(getBearer(request), secret);
+      if (!payload || payload.role !== "user") return json({ error: "Inicia sesión para reclamar tu ticket." }, 401);
+
+      const user = await getUserById(env, payload.sub, false);
+      if (!user) return json({ error: "Usuario no encontrado." }, 404);
+      if (user.is_suspended) return json({ error: "Tu cuenta está suspendida." }, 403);
+
+      const currentTickets = Number(user.recharge_tickets || 0);
+      if (currentTickets < 1) {
+        return json({ error: "No tienes tickets de recarga disponibles." }, 400);
+      }
+
+      const body = await request.json().catch(() => ({}));
+      const store = await getStoreData(env);
+      const game = store.games.find(g => g.id === body.gameId);
+      const playerId = String(body.playerId || "").trim();
+      const zoneId = String(body.zoneId || "").trim();
+      const nickname = String(body.nickname || "").trim();
+
+      if (!game) return json({ error: "Selecciona un juego válido." }, 400);
+      if (!playerId) return json({ error: "El ID de jugador es obligatorio." }, 400);
+      if (game.needsZone && !zoneId) return json({ error: "El Zone ID es obligatorio para este juego." }, 400);
+
+      const nextTickets = currentTickets - 1;
+      await env.DB.prepare("UPDATE users SET recharge_tickets = ? WHERE id = ?")
+        .bind(nextTickets, payload.sub).run();
+
+      const id = "tkt_" + crypto.randomUUID();
+      const code = "TKT-" + Math.floor(100000 + Math.random() * 900000);
+      const rewardLabel = String(store.config.wheel?.ticketRewardLabel || DEFAULT_WHEEL.ticketRewardLabel);
+      const createdAt = new Date().toISOString();
+
+      await env.DB.prepare(`
+        INSERT INTO ticket_redemptions (
+          id, code, user_id, user_name, game_id, game_name,
+          player_id, zone_id, nickname, reward_label, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pendiente', ?)
+      `).bind(
+        id, code, payload.sub, user.name, game.id, game.name,
+        playerId, zoneId, nickname, rewardLabel, createdAt
+      ).run();
+
+      return json({
+        ok: true,
+        recharge_tickets: nextTickets,
+        redemption: {
+          id, code, user_id: payload.sub, user_name: user.name,
+          game_id: game.id, game_name: game.name, player_id: playerId,
+          zone_id: zoneId, nickname, reward_label: rewardLabel,
+          status: "Pendiente", created_at: createdAt
+        }
+      }, 201);
+    }
+
     /* 3. AUTENTICACIÓN DE USUARIOS */
     if (method === "POST" && path === "auth/register") {
       const { name, email, password } = await request.json();
@@ -980,7 +1218,7 @@ export async function onRequest(context) {
       const id = "usr_" + crypto.randomUUID();
       const passwordHash = await hashPassword(password);
       await env.DB.prepare(
-        "INSERT INTO users (id, name, email, password_hash, avatar_url, bio, gender, birthday, age, level_index, level_penalty) VALUES (?, ?, ?, ?, '', '', '', '', NULL, 0, 0)"
+        "INSERT INTO users (id, name, email, password_hash, avatar_url, bio, gender, birthday, age, level_index, level_penalty, arcoins, recharge_tickets, extra_spins, is_suspended) VALUES (?, ?, ?, ?, '', '', '', '', NULL, 0, 0, 0, 0, 0, 0)"
       ).bind(id, cleanName, cleanEmail, passwordHash).run();
 
       const user = await getUserById(env, id);
@@ -991,10 +1229,13 @@ export async function onRequest(context) {
     if (method === "POST" && path === "auth/login") {
       const { email, password } = await request.json();
       const cleanEmail = String(email || "").trim().toLowerCase();
-      const row = await env.DB.prepare("SELECT id, password_hash FROM users WHERE email = ?").bind(cleanEmail).first();
+      const row = await env.DB.prepare("SELECT id, password_hash, COALESCE(is_suspended, 0) AS is_suspended FROM users WHERE email = ?").bind(cleanEmail).first();
 
       if (!row || !(await verifyPassword(password || "", row.password_hash))) {
         return json({ error: "Correo o contraseña incorrectos." }, 401);
+      }
+      if (row.is_suspended) {
+        return json({ error: "Tu cuenta ha sido suspendida. Contáctanos por WhatsApp." }, 403);
       }
 
       const user = await getUserById(env, row.id);
@@ -1007,16 +1248,18 @@ export async function onRequest(context) {
       if (!payload || payload.role !== "user") return json({ error: "No autenticado." }, 401);
       const user = await getUserById(env, payload.sub);
       if (!user) return json({ error: "Usuario no encontrado." }, 401);
+      if (user.is_suspended) return json({ error: "Tu cuenta ha sido suspendida." }, 403);
       return json({ user });
     }
 
-    /* 4. PERFILES DE USUARIO (AVATAR, BIO, GÉNERO, CUMPLEAÑOS, EDAD, NIVEL) Y CAMBIO DE NOMBRE ($5 USD) */
+    /* 4. PERFILES DE USUARIO Y CAMBIO DE NOMBRE ($5 USD) */
     if (method === "GET" && path === "profile") {
       const payload = await verifyJwt(getBearer(request), secret);
       if (!payload || payload.role !== "user") return json({ error: "Inicia sesión para ver tu perfil." }, 401);
 
       const user = await getUserById(env, payload.sub);
       if (!user) return json({ error: "Usuario no encontrado." }, 404);
+      if (user.is_suspended) return json({ error: "Tu cuenta está suspendida." }, 403);
 
       const { results: requests } = await env.DB.prepare(
         "SELECT * FROM name_change_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 20"
@@ -1032,6 +1275,7 @@ export async function onRequest(context) {
       const body = await request.json();
       const current = await getUserById(env, payload.sub, false);
       if (!current) return json({ error: "Usuario no encontrado." }, 404);
+      if (current.is_suspended) return json({ error: "Tu cuenta está suspendida." }, 403);
 
       const nextBio = body.bio !== undefined ? String(body.bio).trim().slice(0, 240) : current.bio;
       let nextAvatar = current.avatar_url;
@@ -1049,17 +1293,13 @@ export async function onRequest(context) {
 
       if (body.gender !== undefined) {
         const g = String(body.gender || "").trim();
-        if (!ALLOWED_GENDERS.includes(g)) {
-          return json({ error: "Opción de género no válida." }, 400);
-        }
+        if (!ALLOWED_GENDERS.includes(g)) return json({ error: "Opción de género no válida." }, 400);
         nextGender = g;
       }
 
       if (body.birthday !== undefined) {
         const b = String(body.birthday || "").trim();
-        if (b && !/^\d{4}-\d{2}-\d{2}$/.test(b)) {
-          return json({ error: "Formato de fecha de cumpleaños inválido." }, 400);
-        }
+        if (b && !/^\d{4}-\d{2}-\d{2}$/.test(b)) return json({ error: "Formato de fecha de cumpleaños inválido." }, 400);
         nextBirthday = b;
       }
 
@@ -1092,6 +1332,7 @@ export async function onRequest(context) {
 
       const current = await getUserById(env, payload.sub, false);
       if (!current) return json({ error: "Usuario no encontrado." }, 404);
+      if (current.is_suspended) return json({ error: "Tu cuenta está suspendida." }, 403);
 
       const body = await request.json();
       const newName = String(body.newName || "").trim();
@@ -1108,16 +1349,12 @@ export async function onRequest(context) {
       const nameTaken = await env.DB.prepare(
         "SELECT id FROM users WHERE LOWER(name) = LOWER(?) AND id != ?"
       ).bind(newName, payload.sub).first();
-      if (nameTaken) {
-        return json({ error: "Ese nombre ya está en uso por otro usuario." }, 409);
-      }
+      if (nameTaken) return json({ error: "Ese nombre ya está en uso por otro usuario." }, 409);
 
       const pending = await env.DB.prepare(
         "SELECT id FROM name_change_requests WHERE user_id = ? AND status = 'Pendiente'"
       ).bind(payload.sub).first();
-      if (pending) {
-        return json({ error: "Ya tienes una solicitud de cambio de nombre pendiente de aprobación." }, 409);
-      }
+      if (pending) return json({ error: "Ya tienes una solicitud de cambio de nombre pendiente." }, 409);
 
       const store = await getStoreData(env);
       const pay = store.payments.find(p => p.id === body.paymentId && p.active);
@@ -1163,7 +1400,7 @@ export async function onRequest(context) {
           COALESCE(birthday, '') AS birthday,
           age,
           COALESCE(level_index, 0) AS level_index
-        FROM users ORDER BY name ASC LIMIT 500
+        FROM users WHERE COALESCE(is_suspended, 0) = 0 ORDER BY name ASC LIMIT 500
       `).all();
       return json({ users: results || [] });
     }
@@ -1178,7 +1415,7 @@ export async function onRequest(context) {
           age,
           COALESCE(level_index, 0) AS level_index,
           COALESCE(level_penalty, 0) AS level_penalty,
-          last_recharge_at, last_decay_at,
+          last_recharge_at, last_decay_at, manual_level_index,
           created_at
         FROM users WHERE id = ?
       `).bind(segments[1]).first();
@@ -1187,21 +1424,15 @@ export async function onRequest(context) {
       const synced = await syncUserLevel(env, raw, false);
       return json({
         user: {
-          id: synced.id,
-          name: synced.name,
-          avatar_url: synced.avatar_url,
-          bio: synced.bio,
-          gender: synced.gender,
-          birthday: synced.birthday,
-          age: synced.age,
-          level_index: synced.level_index,
-          level: synced.level,
+          id: synced.id, name: synced.name, avatar_url: synced.avatar_url,
+          bio: synced.bio, gender: synced.gender, birthday: synced.birthday,
+          age: synced.age, level_index: synced.level_index, level: synced.level,
           created_at: synced.created_at
         }
       });
     }
 
-    /* 5. NOTIFICACIONES (CAMPANITA EN TIEMPO REAL) */
+    /* 5. NOTIFICACIONES */
     if (method === "GET" && path === "notifications") {
       const payload = await verifyJwt(getBearer(request), secret);
       if (!payload || payload.role !== "user") return json({ error: "Inicia sesión para ver tus notificaciones." }, 401);
@@ -1214,10 +1445,7 @@ export async function onRequest(context) {
         "SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND is_read = 0"
       ).bind(payload.sub).first();
 
-      return json({
-        notifications: results || [],
-        unreadCount: Number(unreadRow?.count || 0)
-      });
+      return json({ notifications: results || [], unreadCount: Number(unreadRow?.count || 0) });
     }
 
     if (method === "POST" && path === "notifications/read") {
@@ -1248,7 +1476,7 @@ export async function onRequest(context) {
       return json({ ok: true, unreadCount: 0 });
     }
 
-    /* 6. NOTICIAS PÚBLICAS, REACCIONES Y COMENTARIOS EN TIEMPO REAL */
+    /* 6. NOTICIAS PÚBLICAS, REACCIONES Y COMENTARIOS */
     if (method === "GET" && path === "news") {
       const payload = await verifyJwt(getBearer(request), secret);
       const currentUserId = payload?.role === "user" ? payload.sub : null;
@@ -1282,36 +1510,23 @@ export async function onRequest(context) {
         const mySet = myMap.get(item.id) || new Set();
         for (const emoji of ALLOWED_EMOJIS) {
           const found = (reactionRows || []).find(r => r.news_id === item.id && r.emoji === emoji);
-          reactions[emoji] = {
-            count: found ? Number(found.count) : 0,
-            reacted: mySet.has(emoji)
-          };
+          reactions[emoji] = { count: found ? Number(found.count) : 0, reacted: mySet.has(emoji) };
         }
-        return {
-          ...item,
-          pinned: Boolean(item.pinned),
-          reactions,
-          comments_count: commentMap.get(item.id) || 0
-        };
+        return { ...item, pinned: Boolean(item.pinned), reactions, comments_count: commentMap.get(item.id) || 0 };
       });
 
       return json({ news, emojis: ALLOWED_EMOJIS, commentEmojis: COMMENT_EMOJIS });
     }
 
-    /* Reaccionar a un comentario específico */
     if (method === "POST" && segments[0] === "news" && segments[1] === "comments" && segments[2] && segments[3] === "react") {
       const payload = await verifyJwt(getBearer(request), secret);
-      if (!payload || payload.role !== "user") {
-        return json({ error: "Inicia sesión para reaccionar a los comentarios." }, 401);
-      }
+      if (!payload || payload.role !== "user") return json({ error: "Inicia sesión para reaccionar." }, 401);
 
       const commentId = segments[2];
       const { emoji } = await request.json();
       if (!COMMENT_EMOJIS.includes(emoji)) return json({ error: "Reacción no válida." }, 400);
 
-      const comment = await env.DB.prepare(
-        "SELECT id, news_id, user_id, content FROM news_comments WHERE id = ?"
-      ).bind(commentId).first();
+      const comment = await env.DB.prepare("SELECT id, news_id, user_id, content FROM news_comments WHERE id = ?").bind(commentId).first();
       if (!comment) return json({ error: "Comentario no encontrado." }, 404);
 
       const existing = await env.DB.prepare(
@@ -1332,25 +1547,16 @@ export async function onRequest(context) {
 
       await broadcastRealtime(env, {
         scope: "all",
-        event: {
-          type: "comment_reaction",
-          newsId: comment.news_id,
-          commentId,
-          counts
-        }
+        event: { type: "comment_reaction", newsId: comment.news_id, commentId, counts }
       });
 
       if (added && comment.user_id !== payload.sub) {
         const actor = await getUserById(env, payload.sub, false);
         const preview = comment.content.slice(0, 48) + (comment.content.length > 48 ? "..." : "");
         await createAndPushNotification(env, {
-          userId: comment.user_id,
-          type: "comment_reaction",
-          actorId: payload.sub,
-          actorName: actor?.name || payload.name,
-          actorAvatar: actor?.avatar_url || "",
-          newsId: comment.news_id,
-          commentId: comment.id,
+          userId: comment.user_id, type: "comment_reaction", actorId: payload.sub,
+          actorName: actor?.name || payload.name, actorAvatar: actor?.avatar_url || "",
+          newsId: comment.news_id, commentId: comment.id,
           message: `${actor?.name || payload.name} reaccionó ${emoji} a tu comentario: "${preview}"`
         });
       }
@@ -1358,12 +1564,9 @@ export async function onRequest(context) {
       return json({ reactions });
     }
 
-    /* Eliminar comentario propio (o cualquier comentario si es Admin) */
     if (method === "DELETE" && segments[0] === "news" && segments[1] === "comments" && segments[2]) {
       const payload = await verifyJwt(getBearer(request), secret);
-      if (!payload || (payload.role !== "user" && payload.role !== "admin")) {
-        return json({ error: "No autorizado." }, 401);
-      }
+      if (!payload || (payload.role !== "user" && payload.role !== "admin")) return json({ error: "No autorizado." }, 401);
 
       const commentId = segments[2];
       const comment = await env.DB.prepare("SELECT id, news_id, user_id FROM news_comments WHERE id = ?").bind(commentId).first();
@@ -1379,15 +1582,10 @@ export async function onRequest(context) {
       await env.DB.prepare("DELETE FROM news_comments WHERE parent_id = ?").bind(commentId).run();
       await env.DB.prepare("DELETE FROM news_comments WHERE id = ?").bind(commentId).run();
 
-      await broadcastRealtime(env, {
-        scope: "all",
-        event: { type: "comment_deleted", newsId: comment.news_id, commentId }
-      });
-
+      await broadcastRealtime(env, { scope: "all", event: { type: "comment_deleted", newsId: comment.news_id, commentId } });
       return json({ ok: true });
     }
 
-    /* Obtener comentarios de una noticia (con sus reacciones y nivel del autor) */
     if (method === "GET" && segments[0] === "news" && segments[1] && segments[1] !== "comments" && segments[2] === "comments") {
       const newsId = segments[1];
       const payload = await verifyJwt(getBearer(request), secret);
@@ -1436,10 +1634,7 @@ export async function onRequest(context) {
         const mySet = myMap.get(c.id) || new Set();
         for (const emoji of COMMENT_EMOJIS) {
           const found = (reactCounts || []).find(r => r.comment_id === c.id && r.emoji === emoji);
-          reactions[emoji] = {
-            count: found ? Number(found.count) : 0,
-            reacted: mySet.has(emoji)
-          };
+          reactions[emoji] = { count: found ? Number(found.count) : 0, reacted: mySet.has(emoji) };
         }
         return { ...c, reactions };
       });
@@ -1447,12 +1642,9 @@ export async function onRequest(context) {
       return json({ comments, commentEmojis: COMMENT_EMOJIS });
     }
 
-    /* Reaccionar a una noticia */
     if (method === "POST" && segments[0] === "news" && segments[1] && segments[1] !== "comments" && segments[2] === "react") {
       const payload = await verifyJwt(getBearer(request), secret);
-      if (!payload || payload.role !== "user") {
-        return json({ error: "Inicia sesión para reaccionar a las noticias." }, 401);
-      }
+      if (!payload || payload.role !== "user") return json({ error: "Inicia sesión para reaccionar." }, 401);
 
       const newsId = segments[1];
       const { emoji } = await request.json();
@@ -1474,21 +1666,16 @@ export async function onRequest(context) {
       }
 
       const { reactions, counts } = await getNewsReactionsSummary(env, newsId, payload.sub);
-
-      await broadcastRealtime(env, {
-        scope: "all",
-        event: { type: "news_reaction", newsId, counts }
-      });
-
+      await broadcastRealtime(env, { scope: "all", event: { type: "news_reaction", newsId, counts } });
       return json({ reactions });
     }
 
-    /* Publicar comentario / respuesta / mención @ */
     if (method === "POST" && segments[0] === "news" && segments[1] && segments[1] !== "comments" && segments[2] === "comments") {
       const payload = await verifyJwt(getBearer(request), secret);
-      if (!payload || payload.role !== "user") {
-        return json({ error: "Inicia sesión para comentar." }, 401);
-      }
+      if (!payload || payload.role !== "user") return json({ error: "Inicia sesión para comentar." }, 401);
+
+      const author = await getUserById(env, payload.sub, false);
+      if (author?.is_suspended) return json({ error: "Tu cuenta está suspendida." }, 403);
 
       const newsId = segments[1];
       const newsRow = await env.DB.prepare("SELECT id, title FROM news WHERE id = ?").bind(newsId).first();
@@ -1520,7 +1707,6 @@ export async function onRequest(context) {
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).bind(id, newsId, payload.sub, parentId, replyToUserId, content, createdAt).run();
 
-      const author = await getUserById(env, payload.sub, false);
       let replyToName = null;
       if (replyToUserId) {
         const target = await env.DB.prepare("SELECT name FROM users WHERE id = ?").bind(replyToUserId).first();
@@ -1528,25 +1714,14 @@ export async function onRequest(context) {
       }
 
       const commentObj = {
-        id,
-        news_id: newsId,
-        user_id: payload.sub,
-        parent_id: parentId,
-        reply_to_user_id: replyToUserId,
-        reply_to_name: replyToName,
-        content,
-        created_at: createdAt,
-        user_name: author?.name || payload.name,
-        user_avatar: author?.avatar_url || "",
-        user_bio: author?.bio || "",
-        user_level_index: Number(author?.level_index || 0),
-        reactions: emptyCommentReactions()
+        id, news_id: newsId, user_id: payload.sub, parent_id: parentId,
+        reply_to_user_id: replyToUserId, reply_to_name: replyToName, content,
+        created_at: createdAt, user_name: author?.name || payload.name,
+        user_avatar: author?.avatar_url || "", user_bio: author?.bio || "",
+        user_level_index: Number(author?.level_index || 0), reactions: emptyCommentReactions()
       };
 
-      await broadcastRealtime(env, {
-        scope: "all",
-        event: { type: "comment_created", newsId, comment: commentObj }
-      });
+      await broadcastRealtime(env, { scope: "all", event: { type: "comment_created", newsId, comment: commentObj } });
 
       const notified = new Set([payload.sub]);
       const snippet = content.slice(0, 60) + (content.length > 60 ? "..." : "");
@@ -1554,13 +1729,9 @@ export async function onRequest(context) {
       if (replyToUserId && !notified.has(replyToUserId)) {
         notified.add(replyToUserId);
         await createAndPushNotification(env, {
-          userId: replyToUserId,
-          type: "reply",
-          actorId: payload.sub,
-          actorName: commentObj.user_name,
-          actorAvatar: commentObj.user_avatar,
-          newsId,
-          commentId: id,
+          userId: replyToUserId, type: "reply", actorId: payload.sub,
+          actorName: commentObj.user_name, actorAvatar: commentObj.user_avatar,
+          newsId, commentId: id,
           message: `${commentObj.user_name} respondió a tu comentario en "${newsRow.title}": ${snippet}`
         });
       }
@@ -1576,13 +1747,9 @@ export async function onRequest(context) {
           if (mentionRegex.test(content)) {
             notified.add(u.id);
             await createAndPushNotification(env, {
-              userId: u.id,
-              type: "mention",
-              actorId: payload.sub,
-              actorName: commentObj.user_name,
-              actorAvatar: commentObj.user_avatar,
-              newsId,
-              commentId: id,
+              userId: u.id, type: "mention", actorId: payload.sub,
+              actorName: commentObj.user_name, actorAvatar: commentObj.user_avatar,
+              newsId, commentId: id,
               message: `${commentObj.user_name} te etiquetó en "${newsRow.title}": ${snippet}`
             });
           }
@@ -1624,7 +1791,7 @@ export async function onRequest(context) {
       return json({ url: `/api/media/${key}` }, 201);
     }
 
-    /* 8. CREAR PEDIDO DE RECARGA (CON CÓDIGO DE DESCUENTO/REFERIDO OPCIONAL) */
+    /* 8. CREAR PEDIDO DE RECARGA */
     if (method === "POST" && path === "orders") {
       const payload = await verifyJwt(getBearer(request), secret);
       if (!payload || payload.role !== "user") {
@@ -1632,6 +1799,8 @@ export async function onRequest(context) {
       }
 
       const currentUser = await getUserById(env, payload.sub, false);
+      if (currentUser?.is_suspended) return json({ error: "Tu cuenta está suspendida." }, 403);
+
       const userName = currentUser?.name || payload.name;
       const userEmail = currentUser?.email || payload.email;
 
@@ -1759,10 +1928,134 @@ export async function onRequest(context) {
         return json({ ok: true });
       }
 
-      if (method === "GET" && path === "admin/orders") {
+      /* GESTIÓN DE USUARIOS (BUSCADOR, NIVEL MANUAL, ARCCOINS, SUSPENDER, ELIMINAR) */
+      if (method === "GET" && path === "admin/users") {
+        const url = new URL(request.url);
+        const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+
+        let results = [];
+        if (q) {
+          const like = `%${q}%`;
+          const res = await env.DB.prepare(`
+            SELECT id, name, email, COALESCE(avatar_url, '') AS avatar_url, COALESCE(bio, '') AS bio,
+              COALESCE(level_index, 0) AS level_index, manual_level_index,
+              COALESCE(arcoins, 0) AS arcoins, COALESCE(recharge_tickets, 0) AS recharge_tickets,
+              COALESCE(extra_spins, 0) AS extra_spins, COALESCE(is_suspended, 0) AS is_suspended,
+              created_at
+            FROM users
+            WHERE LOWER(name) LIKE ? OR LOWER(email) LIKE ?
+            ORDER BY created_at DESC LIMIT 80
+          `).bind(like, like).all();
+          results = res.results || [];
+        } else {
+          const res = await env.DB.prepare(`
+            SELECT id, name, email, COALESCE(avatar_url, '') AS avatar_url, COALESCE(bio, '') AS bio,
+              COALESCE(level_index, 0) AS level_index, manual_level_index,
+              COALESCE(arcoins, 0) AS arcoins, COALESCE(recharge_tickets, 0) AS recharge_tickets,
+              COALESCE(extra_spins, 0) AS extra_spins, COALESCE(is_suspended, 0) AS is_suspended,
+              created_at
+            FROM users
+            ORDER BY created_at DESC LIMIT 80
+          `).all();
+          results = res.results || [];
+        }
+
+        return json({ users: results });
+      }
+
+      if (method === "PATCH" && segments[0] === "admin" && segments[1] === "users" && segments[2]) {
+        const userId = segments[2];
+        const body = await request.json();
+        const existing = await getUserById(env, userId, false);
+        if (!existing) return json({ error: "Usuario no encontrado." }, 404);
+
+        const nextName = body.name !== undefined ? String(body.name).trim().slice(0, 32) : existing.name;
+        const nextBio = body.bio !== undefined ? String(body.bio).trim().slice(0, 240) : existing.bio;
+        const nextCoins = body.arcoins !== undefined ? Math.max(0, parseInt(body.arcoins, 10) || 0) : Number(existing.arcoins || 0);
+        const nextTickets = body.recharge_tickets !== undefined ? Math.max(0, parseInt(body.recharge_tickets, 10) || 0) : Number(existing.recharge_tickets || 0);
+        const nextExtra = body.extra_spins !== undefined ? Math.max(0, parseInt(body.extra_spins, 10) || 0) : Number(existing.extra_spins || 0);
+        const nextSuspended = body.is_suspended !== undefined ? (body.is_suspended ? 1 : 0) : Number(existing.is_suspended || 0);
+
+        let nextManualLevel = existing.manual_level_index;
+        let nextLevelIndex = Number(existing.level_index || 0);
+
+        if (body.manual_level_index !== undefined) {
+          if (body.manual_level_index === null || body.manual_level_index === "") {
+            nextManualLevel = null;
+          } else {
+            const parsed = Math.max(0, Math.min(LEVELS.length - 1, parseInt(body.manual_level_index, 10) || 0));
+            nextManualLevel = parsed;
+            nextLevelIndex = parsed;
+          }
+        }
+
+        await env.DB.prepare(`
+          UPDATE users
+          SET name = ?, bio = ?, arcoins = ?, recharge_tickets = ?, extra_spins = ?,
+              is_suspended = ?, manual_level_index = ?, level_index = ?
+          WHERE id = ?
+        `).bind(
+          nextName, nextBio, nextCoins, nextTickets, nextExtra,
+          nextSuspended, nextManualLevel, nextLevelIndex, userId
+        ).run();
+
+        const updated = await getUserById(env, userId, true);
+        if (updated?.level) {
+          await broadcastRealtime(env, {
+            scope: "users",
+            userIds: [userId],
+            event: { type: "level_updated", userId, level: updated.level }
+          });
+        }
+
+        return json({ ok: true, user: updated });
+      }
+
+      if (method === "DELETE" && segments[0] === "admin" && segments[1] === "users" && segments[2]) {
+        const userId = segments[2];
+        await env.DB.prepare("DELETE FROM notifications WHERE user_id = ?").bind(userId).run();
+        await env.DB.prepare("DELETE FROM news_reactions WHERE user_id = ?").bind(userId).run();
+        await env.DB.prepare("DELETE FROM comment_reactions WHERE user_id = ?").bind(userId).run();
+        await env.DB.prepare("DELETE FROM news_comments WHERE user_id = ?").bind(userId).run();
+        await env.DB.prepare("DELETE FROM name_change_requests WHERE user_id = ?").bind(userId).run();
+        await env.DB.prepare("DELETE FROM ticket_redemptions WHERE user_id = ?").bind(userId).run();
+        await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId).run();
+        return json({ ok: true });
+      }
+
+      /* TICKETS DE RECARGA GRATIS CANJEADOS */
+      if (method === "GET" && path === "admin/tickets") {
         const { results } = await env.DB.prepare(
-          "SELECT * FROM orders ORDER BY created_at DESC LIMIT 200"
+          "SELECT * FROM ticket_redemptions ORDER BY CASE WHEN status = 'Pendiente' THEN 0 ELSE 1 END, created_at DESC LIMIT 100"
         ).all();
+        return json({ tickets: results || [] });
+      }
+
+      if (method === "PATCH" && segments[0] === "admin" && segments[1] === "tickets" && segments[2]) {
+        const ticketId = segments[2];
+        const { status } = await request.json();
+        if (!["Pendiente", "Completado", "Rechazado"].includes(status)) {
+          return json({ error: "Estado inválido." }, 400);
+        }
+
+        const row = await env.DB.prepare("SELECT * FROM ticket_redemptions WHERE id = ?").bind(ticketId).first();
+        if (!row) return json({ error: "Canje no encontrado." }, 404);
+
+        await env.DB.prepare("UPDATE ticket_redemptions SET status = ? WHERE id = ?").bind(status, ticketId).run();
+
+        if (status === "Completado" && row.status !== "Completado") {
+          await createAndPushNotification(env, {
+            userId: row.user_id,
+            type: "order",
+            actorName: "ArcanStore",
+            message: `¡Tu recarga gratis por Ticket (${row.code} — ${row.game_name}) fue completada!`
+          });
+        }
+        return json({ ok: true });
+      }
+
+      if (method === "GET" && path === "admin/orders") {
+        const { results } = await env.DB.prepare("SELECT * FROM orders ORDER BY created_at DESC LIMIT 200").all();
         return json({ orders: results || [] });
       }
 
@@ -1785,11 +2078,9 @@ export async function onRequest(context) {
         return json({ ok: true });
       }
 
-      /* GESTIÓN DE CÓDIGOS DE DESCUENTO Y REFERIDOS (EXCLUSIVO ADMIN) */
+      /* CÓDIGOS DE DESCUENTO Y REFERIDOS */
       if (method === "GET" && path === "admin/promos") {
-        const { results: codes } = await env.DB.prepare(
-          "SELECT * FROM promo_codes ORDER BY created_at DESC"
-        ).all();
+        const { results: codes } = await env.DB.prepare("SELECT * FROM promo_codes ORDER BY created_at DESC").all();
 
         const { results: statsRows } = await env.DB.prepare(`
           SELECT
@@ -1808,12 +2099,9 @@ export async function onRequest(context) {
         const promos = (codes || []).map(p => {
           const st = statsMap.get(String(p.code).toUpperCase()) || {};
           return {
-            ...p,
-            active: Boolean(p.active),
-            total_uses: Number(st.total_uses || 0),
-            completed_uses: Number(st.completed_uses || 0),
-            pending_uses: Number(st.pending_uses || 0),
-            total_sales_usd: Number(st.total_sales_usd || 0),
+            ...p, active: Boolean(p.active),
+            total_uses: Number(st.total_uses || 0), completed_uses: Number(st.completed_uses || 0),
+            pending_uses: Number(st.pending_uses || 0), total_sales_usd: Number(st.total_sales_usd || 0),
             total_discount_usd: Number(st.total_discount_usd || 0)
           };
         });
@@ -1828,13 +2116,10 @@ export async function onRequest(context) {
         const discountType = body.discount_type === "fixed" ? "fixed" : "percent";
         const discountValue = Math.max(0, Number(body.discount_value || 0));
         const maxUses = body.max_uses === "" || body.max_uses === null || body.max_uses === undefined
-          ? null
-          : Math.max(1, parseInt(body.max_uses, 10) || 1);
+          ? null : Math.max(1, parseInt(body.max_uses, 10) || 1);
 
         if (code.length < 2) return json({ error: "El código debe tener al menos 2 letras o números." }, 400);
-        if (discountType === "percent" && discountValue > 100) {
-          return json({ error: "El porcentaje de descuento no puede superar el 100%." }, 400);
-        }
+        if (discountType === "percent" && discountValue > 100) return json({ error: "Máximo 100%." }, 400);
 
         const exists = await env.DB.prepare("SELECT id FROM promo_codes WHERE UPPER(code) = ?").bind(code).first();
         if (exists) return json({ error: "Ese código ya existe." }, 409);
@@ -1856,19 +2141,9 @@ export async function onRequest(context) {
 
         const active = body.active !== undefined ? (body.active ? 1 : 0) : existing.active;
         const ownerName = body.owner_name !== undefined ? String(body.owner_name).trim().slice(0, 60) : existing.owner_name;
-        const discountType = body.discount_type !== undefined
-          ? (body.discount_type === "fixed" ? "fixed" : "percent")
-          : existing.discount_type;
-        const discountValue = body.discount_value !== undefined
-          ? Math.max(0, Number(body.discount_value || 0))
-          : existing.discount_value;
-        const maxUses = body.max_uses !== undefined
-          ? (body.max_uses === "" || body.max_uses === null ? null : Math.max(1, parseInt(body.max_uses, 10) || 1))
-          : existing.max_uses;
-
-        if (discountType === "percent" && discountValue > 100) {
-          return json({ error: "El descuento porcentual no puede superar el 100%." }, 400);
-        }
+        const discountType = body.discount_type !== undefined ? (body.discount_type === "fixed" ? "fixed" : "percent") : existing.discount_type;
+        const discountValue = body.discount_value !== undefined ? Math.max(0, Number(body.discount_value || 0)) : existing.discount_value;
+        const maxUses = body.max_uses !== undefined ? (body.max_uses === "" || body.max_uses === null ? null : Math.max(1, parseInt(body.max_uses, 10) || 1)) : existing.max_uses;
 
         await env.DB.prepare(
           "UPDATE promo_codes SET active = ?, owner_name = ?, discount_type = ?, discount_value = ?, max_uses = ? WHERE id = ?"
@@ -1882,7 +2157,7 @@ export async function onRequest(context) {
         return json({ ok: true });
       }
 
-      /* Gestión de solicitudes de cambio de nombre ($5 USD) */
+      /* SOLICITUDES DE CAMBIO DE NOMBRE */
       if (method === "GET" && path === "admin/name-changes") {
         const { results } = await env.DB.prepare(`
           SELECT r.*, u.email AS user_email, COALESCE(u.avatar_url, '') AS user_avatar
@@ -1897,45 +2172,31 @@ export async function onRequest(context) {
       if (method === "PATCH" && segments[0] === "admin" && segments[1] === "name-changes" && segments[2]) {
         const reqId = segments[2];
         const { status } = await request.json();
-        if (!["Aprobado", "Rechazado"].includes(status)) {
-          return json({ error: "Estado inválido (usa Aprobado o Rechazado)." }, 400);
-        }
+        if (!["Aprobado", "Rechazado"].includes(status)) return json({ error: "Estado inválido." }, 400);
 
         const reqRow = await env.DB.prepare("SELECT * FROM name_change_requests WHERE id = ?").bind(reqId).first();
         if (!reqRow) return json({ error: "Solicitud no encontrada." }, 404);
 
         if (status === "Aprobado" && reqRow.status !== "Aprobado") {
-          const taken = await env.DB.prepare(
-            "SELECT id FROM users WHERE LOWER(name) = LOWER(?) AND id != ?"
-          ).bind(reqRow.new_name, reqRow.user_id).first();
-          if (taken) {
-            return json({ error: "Otro usuario ya tomó ese nombre." }, 409);
-          }
+          const taken = await env.DB.prepare("SELECT id FROM users WHERE LOWER(name) = LOWER(?) AND id != ?")
+            .bind(reqRow.new_name, reqRow.user_id).first();
+          if (taken) return json({ error: "Otro usuario ya tomó ese nombre." }, 409);
 
-          await env.DB.prepare("UPDATE users SET name = ? WHERE id = ?")
-            .bind(reqRow.new_name, reqRow.user_id).run();
-          await env.DB.prepare("UPDATE orders SET user_name = ? WHERE user_id = ?")
-            .bind(reqRow.new_name, reqRow.user_id).run();
+          await env.DB.prepare("UPDATE users SET name = ? WHERE id = ?").bind(reqRow.new_name, reqRow.user_id).run();
+          await env.DB.prepare("UPDATE orders SET user_name = ? WHERE user_id = ?").bind(reqRow.new_name, reqRow.user_id).run();
         }
 
-        await env.DB.prepare("UPDATE name_change_requests SET status = ? WHERE id = ?")
-          .bind(status, reqId).run();
+        await env.DB.prepare("UPDATE name_change_requests SET status = ? WHERE id = ?").bind(status, reqId).run();
 
         const msg = status === "Aprobado"
           ? `¡Tu cambio de nombre a "${reqRow.new_name}" fue aprobado!`
-          : `Tu solicitud de cambio de nombre a "${reqRow.new_name}" fue rechazada. Contáctanos por WhatsApp si necesitas ayuda.`;
+          : `Tu solicitud de cambio de nombre a "${reqRow.new_name}" fue rechazada.`;
 
-        await createAndPushNotification(env, {
-          userId: reqRow.user_id,
-          type: "name_change",
-          actorName: "ArcanStore",
-          message: msg
-        });
+        await createAndPushNotification(env, { userId: reqRow.user_id, type: "name_change", actorName: "ArcanStore", message: msg });
 
         if (status === "Aprobado") {
           await broadcastRealtime(env, {
-            scope: "users",
-            userIds: [reqRow.user_id],
+            scope: "users", userIds: [reqRow.user_id],
             event: { type: "name_changed", userId: reqRow.user_id, newName: reqRow.new_name }
           });
         }
@@ -1943,7 +2204,7 @@ export async function onRequest(context) {
         return json({ ok: true });
       }
 
-      /* Gestión exclusiva de Noticias / Anuncios desde Admin */
+      /* NOTICIAS DESDE ADMIN */
       if (method === "POST" && path === "admin/news") {
         const body = await request.json();
         const title = String(body.title || "").trim();
@@ -1952,9 +2213,7 @@ export async function onRequest(context) {
         const tag = String(body.tag || "Anuncio").trim().slice(0, 24);
         const pinned = body.pinned ? 1 : 0;
 
-        if (title.length < 2 || content.length < 2) {
-          return json({ error: "El título y el contenido son obligatorios." }, 400);
-        }
+        if (title.length < 2 || content.length < 2) return json({ error: "Título y contenido obligatorios." }, 400);
 
         const id = "nws_" + crypto.randomUUID();
         const now = new Date().toISOString();
@@ -1980,11 +2239,7 @@ export async function onRequest(context) {
           reactions: emptyNewsReactions, comments_count: 0
         };
 
-        await broadcastRealtime(env, {
-          scope: "all",
-          event: { type: "news_created", news: newsObj, message: notifMsg }
-        });
-
+        await broadcastRealtime(env, { scope: "all", event: { type: "news_created", news: newsObj, message: notifMsg } });
         return json({ news: newsObj }, 201);
       }
 
@@ -1997,56 +2252,38 @@ export async function onRequest(context) {
         const tag = String(body.tag || "Anuncio").trim().slice(0, 24);
         const pinned = body.pinned ? 1 : 0;
 
-        if (title.length < 2 || content.length < 2) {
-          return json({ error: "El título y el contenido son obligatorios." }, 400);
-        }
+        if (title.length < 2 || content.length < 2) return json({ error: "Título y contenido obligatorios." }, 400);
 
         await env.DB.prepare(`
-          UPDATE news
-          SET title = ?, content = ?, image_url = ?, tag = ?, pinned = ?, updated_at = CURRENT_TIMESTAMP
+          UPDATE news SET title = ?, content = ?, image_url = ?, tag = ?, pinned = ?, updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
         `).bind(title, content, imageUrl, tag, pinned, newsId).run();
 
-        await broadcastRealtime(env, {
-          scope: "all",
-          event: { type: "news_updated", newsId }
-        });
-
+        await broadcastRealtime(env, { scope: "all", event: { type: "news_updated", newsId } });
         return json({ ok: true });
       }
 
       if (method === "DELETE" && segments[0] === "admin" && segments[1] === "news" && segments[2]) {
         const newsId = segments[2];
-        await env.DB.prepare(
-          "DELETE FROM comment_reactions WHERE comment_id IN (SELECT id FROM news_comments WHERE news_id = ?)"
-        ).bind(newsId).run();
+        await env.DB.prepare("DELETE FROM comment_reactions WHERE comment_id IN (SELECT id FROM news_comments WHERE news_id = ?)").bind(newsId).run();
         await env.DB.prepare("DELETE FROM news_comments WHERE news_id = ?").bind(newsId).run();
         await env.DB.prepare("DELETE FROM news_reactions WHERE news_id = ?").bind(newsId).run();
         await env.DB.prepare("DELETE FROM notifications WHERE news_id = ?").bind(newsId).run();
         await env.DB.prepare("DELETE FROM news WHERE id = ?").bind(newsId).run();
 
-        await broadcastRealtime(env, {
-          scope: "all",
-          event: { type: "news_deleted", newsId }
-        });
-
+        await broadcastRealtime(env, { scope: "all", event: { type: "news_deleted", newsId } });
         return json({ ok: true });
       }
 
       if (method === "DELETE" && segments[0] === "admin" && segments[1] === "comments" && segments[2]) {
         const commentId = segments[2];
         const comment = await env.DB.prepare("SELECT news_id FROM news_comments WHERE id = ?").bind(commentId).first();
-        await env.DB.prepare(
-          "DELETE FROM comment_reactions WHERE comment_id = ? OR comment_id IN (SELECT id FROM news_comments WHERE parent_id = ?)"
-        ).bind(commentId, commentId).run();
+        await env.DB.prepare("DELETE FROM comment_reactions WHERE comment_id = ? OR comment_id IN (SELECT id FROM news_comments WHERE parent_id = ?)").bind(commentId, commentId).run();
         await env.DB.prepare("DELETE FROM news_comments WHERE parent_id = ?").bind(commentId).run();
         await env.DB.prepare("DELETE FROM news_comments WHERE id = ?").bind(commentId).run();
 
         if (comment?.news_id) {
-          await broadcastRealtime(env, {
-            scope: "all",
-            event: { type: "comment_deleted", newsId: comment.news_id, commentId }
-          });
+          await broadcastRealtime(env, { scope: "all", event: { type: "comment_deleted", newsId: comment.news_id, commentId } });
         }
         return json({ ok: true });
       }
