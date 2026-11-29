@@ -143,6 +143,7 @@ const App = {
 
   checkout: {
     gameId: null,
+    rechargeMode: null,
     step: 1,
     playerId: "",
     zoneId: "",
@@ -189,6 +190,40 @@ const App = {
     } else {
       setTimeout(() => this.maybeShowWaPopup(), 900);
     }
+  },
+
+  /* ================= NORMALIZACIÓN DE MODOS Y PAQUETES ================= */
+  normalizeStoreState() {
+    if (!this.state) return;
+    if (!this.state.config) this.state.config = {};
+    if (!this.state.config.rechargeModes) {
+      this.state.config.rechargeModes = { autoEnabled: true, manualEnabled: true };
+    } else {
+      if (this.state.config.rechargeModes.autoEnabled === undefined) {
+        this.state.config.rechargeModes.autoEnabled = true;
+      }
+      if (this.state.config.rechargeModes.manualEnabled === undefined) {
+        this.state.config.rechargeModes.manualEnabled = true;
+      }
+    }
+    if (!Array.isArray(this.state.games)) this.state.games = [];
+    this.state.games.forEach(g => {
+      if (!Array.isArray(g.packages)) g.packages = [];
+      if (!Array.isArray(g.autoPackages)) g.autoPackages = [];
+    });
+  },
+
+  getRechargeModes() {
+    const rm = this.state?.config?.rechargeModes || {};
+    return {
+      autoEnabled: rm.autoEnabled !== false,
+      manualEnabled: rm.manualEnabled !== false
+    };
+  },
+
+  getGamePackages(game, mode = "manual") {
+    if (!game) return [];
+    return mode === "auto" ? (game.autoPackages || []) : (game.packages || []);
   },
 
   /* ================= ANUNCIO FLOTANTE CANAL DE WHATSAPP ================= */
@@ -261,6 +296,7 @@ const App = {
     try {
       const data = await this.api("bootstrap");
       this.state = data;
+      this.normalizeStoreState();
       if (Array.isArray(data.levels) && data.levels.length) {
         this.levels = data.levels;
       }
@@ -1156,6 +1192,7 @@ const App = {
     this.applyAppearance();
     const query = (document.getElementById("search-games")?.value || "").toLowerCase().trim();
     const grid = document.getElementById("games-grid");
+    const modes = this.getRechargeModes();
 
     const filtered = this.state.games.filter(g =>
       g.name.toLowerCase().includes(query) || g.subtitle.toLowerCase().includes(query)
@@ -1167,7 +1204,12 @@ const App = {
     }
 
     grid.innerHTML = filtered.map(g => {
-      const minPrice = g.packages.length ? Math.min(...g.packages.map(p => Number(p.priceUsd))) : 0;
+      const pool = [
+        ...(modes.manualEnabled ? (g.packages || []) : []),
+        ...(modes.autoEnabled ? (g.autoPackages || []) : [])
+      ];
+      const fallbackPool = pool.length ? pool : [...(g.packages || []), ...(g.autoPackages || [])];
+      const minPrice = fallbackPool.length ? Math.min(...fallbackPool.map(p => Number(p.priceUsd))) : 0;
       return `
         <article class="game-card" onclick="App.startCheckout('${g.id}')">
           <div class="game-cover-wrap">
@@ -1921,9 +1963,9 @@ const App = {
     if (this.checkout.receiptPreviewUrl) URL.revokeObjectURL(this.checkout.receiptPreviewUrl);
 
     this.checkout = {
-      gameId, step: 1, playerId: "", zoneId: "", nickname: "", confirmedId: false,
+      gameId, rechargeMode: null, step: 1, playerId: "", zoneId: "", nickname: "", confirmedId: false,
       verifyingId: false, verifyStatus: null, verifyMessage: "",
-      packageId: game.packages[0]?.id || null, paymentId: this.state.payments.find(p => p.active)?.id || null,
+      packageId: null, paymentId: this.state.payments.find(p => p.active)?.id || null,
       promoInput: "", appliedPromo: null, checkingPromo: false,
       reference: "", receiptBlob: null, receiptPreviewUrl: "", submitting: false, lastOrder: null
     };
@@ -1936,6 +1978,19 @@ const App = {
 
     this.renderCheckoutStep();
     this.openModal("modal-checkout");
+  },
+
+  selectRechargeMode(mode) {
+    const modes = this.getRechargeModes();
+    if (mode === "auto" && !modes.autoEnabled) return this.toast("Método de recarga no disponible.");
+    if (mode === "manual" && !modes.manualEnabled) return this.toast("Método de recarga no disponible.");
+
+    const game = this.state.games.find(g => g.id === this.checkout.gameId);
+    const pkgs = this.getGamePackages(game, mode);
+    this.checkout.rechargeMode = mode;
+    this.checkout.packageId = pkgs[0]?.id || null;
+    this.checkout.appliedPromo = null;
+    this.renderCheckoutStep();
   },
 
   async verifyCheckoutId() {
@@ -1983,7 +2038,10 @@ const App = {
     if (!raw) return this.toast("Ingresa un código.");
     c.promoInput = raw; c.checkingPromo = true; this.renderCheckoutStep();
     try {
-      c.appliedPromo = await this.api("promo/validate", { method: "POST", body: { code: raw, gameId: c.gameId, packageId: c.packageId } });
+      c.appliedPromo = await this.api("promo/validate", {
+        method: "POST",
+        body: { code: raw, gameId: c.gameId, packageId: c.packageId, rechargeMode: c.rechargeMode || "manual" }
+      });
       this.toast(`Código ${c.appliedPromo.code} aplicado ✓`);
     } catch (err) { c.appliedPromo = null; this.toast(err.message); }
     finally { c.checkingPromo = false; this.renderCheckoutStep(); }
@@ -1995,6 +2053,7 @@ const App = {
     const c = this.checkout;
     const game = this.state.games.find(g => g.id === c.gameId);
     const body = document.getElementById("checkout-body");
+    const modes = this.getRechargeModes();
 
     document.querySelectorAll("#checkout-stepper .step").forEach(el => {
       el.classList.toggle("active", Number(el.dataset.step) <= c.step);
@@ -2008,8 +2067,35 @@ const App = {
             </span>
           </div>` : "";
 
-      body.innerHTML = `
-        <h4>Paso 1: Ingresa los datos de tu cuenta</h4>
+      const modeCardsHtml = `
+        <h4 style="margin-bottom:10px;">Elige cómo deseas recargar</h4>
+        <div class="recharge-mode-grid">
+          <button type="button" class="recharge-mode-card ${c.rechargeMode === "auto" ? "selected" : ""} ${!modes.autoEnabled ? "disabled" : ""}"
+            onclick="App.selectRechargeMode('auto')" ${!modes.autoEnabled ? "disabled" : ""}>
+            <div class="recharge-mode-top">
+              <span class="recharge-mode-title">⚡ Recarga automática</span>
+              ${!modes.autoEnabled ? `<span class="mode-off-pill">Método de recarga no disponible</span>` : `<span class="badge">Inmediata</span>`}
+            </div>
+            <p class="recharge-mode-desc">
+              ${modes.autoEnabled ? "Pague y recargue de forma inmediata." : "Método de recarga no disponible en este momento."}
+            </p>
+          </button>
+
+          <button type="button" class="recharge-mode-card ${c.rechargeMode === "manual" ? "selected" : ""} ${!modes.manualEnabled ? "disabled" : ""}"
+            onclick="App.selectRechargeMode('manual')" ${!modes.manualEnabled ? "disabled" : ""}>
+            <div class="recharge-mode-top">
+              <span class="recharge-mode-title">👤 Recarga con administrador</span>
+              ${!modes.manualEnabled ? `<span class="mode-off-pill">Método de recarga no disponible</span>` : `<span class="badge">WhatsApp</span>`}
+            </div>
+            <p class="recharge-mode-desc">
+              ${modes.manualEnabled ? "Envíe su pedido y el comprobante de pago a uno de nuestros administradores mediante WhatsApp y espere a que haga su recarga." : "Método de recarga no disponible en este momento."}
+            </p>
+          </button>
+        </div>
+      `;
+
+      const accountFieldsHtml = c.rechargeMode ? `
+        <h4 style="margin-top:16px;">Paso 1: Ingresa los datos de tu cuenta</h4>
         <label class="field-label">${this.esc(game.idLabel || "ID de Jugador")} *</label>
         <div style="display:flex;gap:8px;align-items:center;">
           <input type="text" id="chk-player-id" class="input" value="${this.esc(c.playerId)}"
@@ -2023,31 +2109,53 @@ const App = {
         <label class="field-label">Nombre en el juego (opcional)</label>
         <input type="text" id="chk-nickname" class="input" value="${this.esc(c.nickname)}" oninput="App.checkout.nickname = this.value" placeholder="Se rellena al verificar o escríbelo tú" />
         <label class="checkbox-card"><input type="checkbox" id="chk-confirm-id" ${c.confirmedId ? "checked" : ""} /><span>Confirmo que el ID ingresado está escrito correctamente.</span></label>
+      ` : `<p class="muted" style="font-size:0.86rem;margin-top:12px;">Selecciona una opción arriba para continuar con tus datos y ver los paquetes disponibles.</p>`;
+
+      body.innerHTML = `
+        ${modeCardsHtml}
+        ${accountFieldsHtml}
         <div class="checkout-actions">
           <button class="btn btn-outline" onclick="App.closeModal('modal-checkout')">Cancelar</button>
-          <button class="btn btn-primary" onclick="App.nextStepFrom1()">Elegir Paquete →</button>
+          <button class="btn btn-primary" onclick="App.nextStepFrom1()" ${!c.rechargeMode ? "disabled" : ""}>Elegir Paquete →</button>
         </div>
       `;
     } else if (c.step === 2) {
+      const pkgs = this.getGamePackages(game, c.rechargeMode);
+      const modeLabel = c.rechargeMode === "auto" ? "⚡ Recarga automática" : "👤 Recarga con administrador";
+      if (pkgs.length && !pkgs.some(p => p.id === c.packageId)) {
+        c.packageId = pkgs[0].id;
+      }
+
       body.innerHTML = `
-        <h4>Paso 2: Selecciona tu paquete</h4>
-        <div class="packages-grid">
-          ${game.packages.map(p => `
-            <div class="pkg-card ${c.packageId === p.id ? "selected" : ""}" onclick="App.selectPackage('${p.id}')">
-              <img src="${this.esc(p.image)}" alt="${this.esc(p.name)}" onerror="App.imgFallback(this, '${this.esc(p.name)}')" />
-              <div class="pkg-name">${this.esc(p.name)}</div>
-              <div class="pkg-usd">${this.formatUsd(p.priceUsd)}</div>
-              <div class="pkg-bs">${this.formatBs(p.priceUsd)}</div>
-            </div>
-          `).join("")}
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <h4 style="margin:0;">Paso 2: Selecciona tu paquete</h4>
+          <span class="badge">${modeLabel}</span>
         </div>
+        ${pkgs.length ? `
+          <div class="packages-grid">
+            ${pkgs.map(p => `
+              <div class="pkg-card ${c.packageId === p.id ? "selected" : ""}" onclick="App.selectPackage('${p.id}')">
+                <img src="${this.esc(p.image)}" alt="${this.esc(p.name)}" onerror="App.imgFallback(this, '${this.esc(p.name)}')" />
+                <div class="pkg-name">${this.esc(p.name)}</div>
+                <div class="pkg-usd">${this.formatUsd(p.priceUsd)}</div>
+                <div class="pkg-bs">${this.formatBs(p.priceUsd)}</div>
+              </div>
+            `).join("")}
+          </div>
+        ` : `
+          <div class="pay-details-box" style="text-align:center;padding:20px;">
+            <p class="muted">Todavía no hay paquetes disponibles para <strong>${modeLabel}</strong> en este juego.</p>
+          </div>
+        `}
         <div class="checkout-actions">
           <button class="btn btn-outline" onclick="App.setCheckoutStep(1)">← Atrás</button>
-          <button class="btn btn-primary" onclick="App.setCheckoutStep(3)">Ir al Pago →</button>
+          <button class="btn btn-primary" onclick="App.setCheckoutStep(3)" ${!pkgs.length || !c.packageId ? "disabled" : ""}>Ir al Pago →</button>
         </div>
       `;
     } else if (c.step === 3) {
-      const pkg = game.packages.find(p => p.id === c.packageId);
+      const pkgs = this.getGamePackages(game, c.rechargeMode);
+      const pkg = pkgs.find(p => p.id === c.packageId);
+      if (!pkg) { this.setCheckoutStep(2); return; }
       const activePayments = this.state.payments.filter(p => p.active);
       const selectedPay = activePayments.find(p => p.id === c.paymentId) || activePayments[0];
       if (selectedPay) c.paymentId = selectedPay.id;
@@ -2055,9 +2163,13 @@ const App = {
       const finalPrice = c.appliedPromo ? Number(c.appliedPromo.finalPriceUsd) : origPrice;
       const discountUsd = c.appliedPromo ? Number(c.appliedPromo.discountUsd) : 0;
       const totalDisplay = selectedPay?.currency === "VES" ? `${this.formatBs(finalPrice)} (${this.formatUsd(finalPrice)})` : this.formatUsd(finalPrice);
+      const modeLabel = c.rechargeMode === "auto" ? "⚡ Recarga automática" : "👤 Recarga con administrador";
 
       body.innerHTML = `
-        <h4>Paso 3: Realiza el pago y sube tu comprobante</h4>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <h4 style="margin:0;">Paso 3: Realiza el pago y sube tu comprobante</h4>
+          <span class="badge">${modeLabel}</span>
+        </div>
         <p class="muted" style="font-size:0.86rem;">Paquete: <strong>${this.esc(pkg.name)}</strong> — Total: ${discountUsd > 0 ? `<span class="price-strike">${this.formatUsd(origPrice)}</span> ` : ""}<strong style="color:var(--accent)">${totalDisplay}</strong></p>
         <div class="promo-box">
           <label class="field-label" style="margin-top:0;">Código de descuento o referido (opcional)</label>
@@ -2079,9 +2191,11 @@ const App = {
       `;
     } else if (c.step === 4) {
       const o = c.lastOrder;
+      const isAuto = (o.recharge_mode || c.rechargeMode) === "auto";
       body.innerHTML = `
         <div style="text-align:center;padding:6px 0;"><div style="font-size:2.4rem;">✅</div><h3>¡Recarga registrada!</h3><p class="muted">Orden: <strong style="color:var(--accent)">${this.esc(o.code)}</strong></p></div>
         <div class="pay-details-box" style="margin-top:14px;">
+          <div><strong>Modalidad:</strong> ${isAuto ? "⚡ Recarga automática" : "👤 Recarga con administrador"}</div>
           <div><strong>Juego:</strong> ${this.esc(o.game_name)} — ${this.esc(o.package_name)}</div>
           <div><strong>ID:</strong> ${this.esc(o.player_id)}${o.zone_id ? ` (${this.esc(o.zone_id)})` : ""}</div>
           ${o.nickname ? `<div><strong>Nickname:</strong> ${this.esc(o.nickname)}</div>` : ""}
@@ -2097,6 +2211,7 @@ const App = {
   },
 
   nextStepFrom1() {
+    if (!this.checkout.rechargeMode) return this.toast("Selecciona un método de recarga.");
     const game = this.state.games.find(g => g.id === this.checkout.gameId);
     const playerId = document.getElementById("chk-player-id").value.trim();
     const zoneId = game.needsZone ? document.getElementById("chk-zone-id").value.trim() : "";
@@ -2106,7 +2221,12 @@ const App = {
     if (game.needsZone && !zoneId) return this.toast("Ingresa tu Zone ID.");
     if (!confirmed) return this.toast("Confirma que tu ID está escrito correctamente.");
     this.checkout.playerId = playerId; this.checkout.zoneId = zoneId; this.checkout.nickname = nickname; this.checkout.confirmedId = true;
-    this.checkout.step = 2; this.renderCheckoutStep();
+    const pkgs = this.getGamePackages(game, this.checkout.rechargeMode);
+    if (!pkgs.some(p => p.id === this.checkout.packageId)) {
+      this.checkout.packageId = pkgs[0]?.id || null;
+    }
+    this.checkout.step = 2;
+    this.renderCheckoutStep();
   },
 
   setCheckoutStep(step) { this.checkout.step = step; this.renderCheckoutStep(); },
@@ -2133,18 +2253,33 @@ const App = {
       const receiptUrl = await this.uploadImageToR2(this.checkout.receiptBlob, "receipts", this.userToken);
       const { order } = await this.api("orders", {
         method: "POST", token: this.userToken,
-        body: { gameId: this.checkout.gameId, packageId: this.checkout.packageId, paymentId: this.checkout.paymentId, playerId: this.checkout.playerId, zoneId: this.checkout.zoneId, nickname: this.checkout.nickname, promoCode: this.checkout.appliedPromo?.code || "", reference: ref, receiptUrl }
+        body: {
+          gameId: this.checkout.gameId,
+          packageId: this.checkout.packageId,
+          rechargeMode: this.checkout.rechargeMode || "manual",
+          paymentId: this.checkout.paymentId,
+          playerId: this.checkout.playerId,
+          zoneId: this.checkout.zoneId,
+          nickname: this.checkout.nickname,
+          promoCode: this.checkout.appliedPromo?.code || "",
+          reference: ref,
+          receiptUrl
+        }
       });
-      this.checkout.lastOrder = order; this.checkout.step = 4; this.toast("¡Recarga guardada!");
+      this.checkout.lastOrder = { ...order, recharge_mode: order.recharge_mode || this.checkout.rechargeMode };
+      this.checkout.step = 4;
+      this.toast("¡Recarga guardada!");
     } catch (err) { this.toast(err.message); }
     finally { this.checkout.submitting = false; this.renderCheckoutStep(); }
   },
 
   buildWhatsAppText(o) {
     const receiptFullUrl = o.receipt_url.startsWith("http") ? o.receipt_url : `${window.location.origin}${o.receipt_url}`;
+    const modeLabel = (o.recharge_mode || this.checkout.rechargeMode) === "auto" ? "⚡ Automática" : "👤 Con Administrador";
     return [
       `🎮 *NUEVA RECARGA - ARCANSTORE*`,
       `📋 *Orden:* ${o.code}`,
+      `⚙️ *Modalidad:* ${modeLabel}`,
       `👤 *Usuario:* ${o.user_name}`,
       `🕹️ *Juego:* ${o.game_name}`,
       `💎 *Paquete:* ${o.package_name}`,
@@ -2552,6 +2687,7 @@ const App = {
       if (target === "news") { this.newsEditor.image_url = url; this.renderAdmin(); return; }
       if (target === "game") { const g = this.state.games.find(x => x.id === gameId); if (g) g.image = url; }
       else if (target === "package") { const p = this.state.games.find(x => x.id === gameId)?.packages.find(x => x.id === pkgId); if (p) p.image = url; }
+      else if (target === "autoPackage") { const p = this.state.games.find(x => x.id === gameId)?.autoPackages?.find(x => x.id === pkgId); if (p) p.image = url; }
       else if (target === "background") { this.state.config.backgroundUrl = url; this.applyAppearance(); }
       await this.saveStoreRemote("Imagen guardada."); this.renderAdmin();
     } catch (err) { this.toast(err.message); }
@@ -2575,6 +2711,13 @@ const App = {
   async resolveNameChange(reqId, status) {
     if (!confirm(`¿Marcar como ${status}?`)) return;
     try { await this.api(`admin/name-changes/${reqId}`, { method: "PATCH", token: this.adminToken, body: { status } }); await this.refreshAdminNameChanges(); } catch (err) { this.toast(err.message); }
+  },
+
+  async toggleRechargeMode(key, enabled) {
+    this.normalizeStoreState();
+    this.state.config.rechargeModes[key] = Boolean(enabled);
+    await this.saveStoreRemote("Estado de métodos de recarga actualizado.");
+    this.renderAdmin();
   },
 
   renderAdmin() {
@@ -2697,9 +2840,28 @@ const App = {
     }
 
     if (this.adminTab === "games") {
+      this.normalizeStoreState();
+      const modes = this.getRechargeModes();
       const game = this.state.games.find(g => g.id === this.selectedAdminGameId) || this.state.games[0];
       if (game) this.selectedAdminGameId = game.id;
+      const autoPackages = game?.autoPackages || [];
+
       box.innerHTML = `
+        <div class="admin-card">
+          <h4>⚙️ Control de Métodos de Recarga (Encender / Apagar)</h4>
+          <p class="hint" style="margin:4px 0 10px;">Si apagas un método, al cliente le aparecerá bloqueado con <strong>"Método de recarga no disponible"</strong>.</p>
+          <div class="admin-grid-2">
+            <label class="checkbox-card" style="margin:0;">
+              <input type="checkbox" ${modes.autoEnabled ? "checked" : ""} onchange="App.toggleRechargeMode('autoEnabled', this.checked)" />
+              <span>⚡ <strong>Recarga automática (G2Bulk)</strong> — ${modes.autoEnabled ? "Activa" : "Apagada"}</span>
+            </label>
+            <label class="checkbox-card" style="margin:0;">
+              <input type="checkbox" ${modes.manualEnabled ? "checked" : ""} onchange="App.toggleRechargeMode('manualEnabled', this.checked)" />
+              <span>👤 <strong>Recarga con administrador (WhatsApp)</strong> — ${modes.manualEnabled ? "Activa" : "Apagada"}</span>
+            </label>
+          </div>
+        </div>
+
         <div class="row-actions" style="justify-content:space-between;margin-bottom:16px;">
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             <select class="input" style="width:auto;min-width:210px;" onchange="App.selectedAdminGameId=this.value;App.renderAdmin()">
@@ -2709,6 +2871,7 @@ const App = {
           </div>
           ${game ? `<button class="btn btn-danger btn-sm" onclick="App.deleteGame('${game.id}')">Eliminar Juego</button>` : ""}
         </div>
+
         ${game ? `
           <div class="admin-card">
             <h4>Datos e Imagen del Juego</h4>
@@ -2734,32 +2897,66 @@ const App = {
               </div>
             </div>
           </div>
+
           <div class="admin-card">
             <div class="row-actions" style="justify-content:space-between;margin-bottom:12px;">
-              <h4>Paquetes de ${this.esc(game.name)}</h4>
-              <button class="btn btn-primary btn-sm" onclick="App.addPackage('${game.id}')">+ Agregar Paquete</button>
+              <h4>👤 Paquetes de recarga manual — ${this.esc(game.name)} (${game.packages.length})</h4>
+              <button class="btn btn-primary btn-sm" onclick="App.addPackage('${game.id}', 'manual')">+ Agregar Paquete Manual</button>
             </div>
-            ${game.packages.map(p => `
+            ${game.packages.length ? game.packages.map(p => `
               <div class="admin-card" style="background:rgba(255,255,255,0.02);">
                 <div class="admin-grid-2">
                   <div>
                     <label class="field-label">Nombre</label>
-                    <input class="input" value="${this.esc(p.name)}" onchange="App.updatePackage('${game.id}','${p.id}','name',this.value)" />
+                    <input class="input" value="${this.esc(p.name)}" onchange="App.updatePackage('${game.id}','${p.id}','name',this.value,'manual')" />
                     <label class="field-label">Precio (USD)</label>
-                    <input type="number" step="0.01" class="input" value="${p.priceUsd}" onchange="App.updatePackage('${game.id}','${p.id}','priceUsd',parseFloat(this.value)||0)" />
+                    <input type="number" step="0.01" class="input" value="${p.priceUsd}" onchange="App.updatePackage('${game.id}','${p.id}','priceUsd',parseFloat(this.value)||0,'manual')" />
                   </div>
                   <div>
                     <label class="field-label">Imagen</label>
                     <div class="img-preview-row">
                       <img class="img-preview" src="${this.esc(p.image)}" onerror="App.imgFallback(this,'PKG')" />
                       <label class="btn btn-primary btn-sm" style="cursor:pointer;">📁<input type="file" accept="image/*" style="display:none;" onchange="App.handleAdminImageUpload(this,'package','${game.id}','${p.id}')" /></label>
-                      <input class="input" value="${this.esc(p.image)}" onchange="App.updatePackage('${game.id}','${p.id}','image',this.value.trim())" />
+                      <input class="input" value="${this.esc(p.image)}" onchange="App.updatePackage('${game.id}','${p.id}','image',this.value.trim(),'manual')" />
                     </div>
-                    <div style="margin-top:10px;text-align:right;"><button class="btn btn-danger btn-sm" onclick="App.deletePackage('${game.id}','${p.id}')">Eliminar</button></div>
+                    <div style="margin-top:10px;text-align:right;"><button class="btn btn-danger btn-sm" onclick="App.deletePackage('${game.id}','${p.id}','manual')">Eliminar</button></div>
                   </div>
                 </div>
               </div>
-            `).join("")}
+            `).join("") : `<p class="muted">No hay paquetes manuales en este juego.</p>`}
+          </div>
+
+          <div class="admin-card" style="border-color:rgba(0,229,255,0.35);">
+            <div class="row-actions" style="justify-content:space-between;margin-bottom:12px;">
+              <h4>⚡ Paquetes de recarga automática (G2Bulk) — ${this.esc(game.name)} (${autoPackages.length})</h4>
+              <button class="btn btn-primary btn-sm" onclick="App.addPackage('${game.id}', 'auto')">+ Agregar Paquete Automático</button>
+            </div>
+            <p class="hint" style="margin-bottom:12px;">Aquí creas los paquetes exclusivos para recarga automática y los vinculas a sus códigos de G2Bulk.</p>
+            ${autoPackages.length ? autoPackages.map(p => `
+              <div class="admin-card" style="background:rgba(0,229,255,0.03);">
+                <div class="admin-grid-2">
+                  <div>
+                    <label class="field-label">Nombre del paquete</label>
+                    <input class="input" value="${this.esc(p.name)}" onchange="App.updatePackage('${game.id}','${p.id}','name',this.value,'auto')" />
+                    <label class="field-label">Precio de venta (USD)</label>
+                    <input type="number" step="0.01" class="input" value="${p.priceUsd}" onchange="App.updatePackage('${game.id}','${p.id}','priceUsd',parseFloat(this.value)||0,'auto')" />
+                    <label class="field-label">Código de juego G2Bulk (ej: mlbb_global)</label>
+                    <input class="input" value="${this.esc(p.g2bulkGameCode || '')}" placeholder="Ej: mlbb_global" onchange="App.updatePackage('${game.id}','${p.id}','g2bulkGameCode',this.value.trim(),'auto')" />
+                  </div>
+                  <div>
+                    <label class="field-label">Imagen</label>
+                    <div class="img-preview-row">
+                      <img class="img-preview" src="${this.esc(p.image)}" onerror="App.imgFallback(this,'AUTO')" />
+                      <label class="btn btn-primary btn-sm" style="cursor:pointer;">📁<input type="file" accept="image/*" style="display:none;" onchange="App.handleAdminImageUpload(this,'autoPackage','${game.id}','${p.id}')" /></label>
+                      <input class="input" value="${this.esc(p.image)}" onchange="App.updatePackage('${game.id}','${p.id}','image',this.value.trim(),'auto')" />
+                    </div>
+                    <label class="field-label">Catalogue / Product ID de G2Bulk</label>
+                    <input class="input" value="${this.esc(p.g2bulkCatalogueId || '')}" placeholder="ID del paquete en G2Bulk" onchange="App.updatePackage('${game.id}','${p.id}','g2bulkCatalogueId',this.value.trim(),'auto')" />
+                    <div style="margin-top:10px;text-align:right;"><button class="btn btn-danger btn-sm" onclick="App.deletePackage('${game.id}','${p.id}','auto')">Eliminar</button></div>
+                  </div>
+                </div>
+              </div>
+            `).join("") : `<p class="muted">Aún no has agregado paquetes automáticos para este juego.</p>`}
           </div>
         ` : ""}
       `;
@@ -2867,17 +3064,57 @@ const App = {
 
   async addGame() {
     const id = "game_" + Date.now();
-    this.state.games.push({ id, name: "Nuevo Juego", subtitle: "Recarga directa", tag: "NUEVO", image: "", needsZone: false, idLabel: "ID de Jugador", zoneLabel: "Zone ID", packages: [{ id: "pkg_" + Date.now(), name: "Paquete Inicial", priceUsd: 1.99, image: "" }] });
+    this.state.games.push({
+      id, name: "Nuevo Juego", subtitle: "Recarga directa", tag: "NUEVO", image: "",
+      needsZone: false, idLabel: "ID de Jugador", zoneLabel: "Zone ID",
+      packages: [{ id: "pkg_" + Date.now(), name: "Paquete Inicial", priceUsd: 1.99, image: "" }],
+      autoPackages: []
+    });
     this.selectedAdminGameId = id; await this.saveStoreRemote("Juego creado."); this.renderAdmin();
   },
   async updateGameField(gameId, field, value) { const g = this.state.games.find(x => x.id === gameId); if (g) { g[field] = value; await this.saveStoreRemote(); this.renderAdmin(); } },
   async deleteGame(gameId) { if (!confirm("¿Eliminar juego?")) return; this.state.games = this.state.games.filter(g => g.id !== gameId); this.selectedAdminGameId = this.state.games[0]?.id || null; await this.saveStoreRemote("Juego eliminado."); this.renderAdmin(); },
-  async addPackage(gameId) { const g = this.state.games.find(x => x.id === gameId); if (g) { g.packages.push({ id: "pkg_" + Date.now(), name: "Nuevo Paquete", priceUsd: 2.00, image: g.image }); await this.saveStoreRemote("Paquete agregado."); this.renderAdmin(); } },
-  async updatePackage(gameId, pkgId, field, value) { const p = this.state.games.find(x => x.id === gameId)?.packages.find(x => x.id === pkgId); if (p) { p[field] = value; await this.saveStoreRemote(); } },
-  async deletePackage(gameId, pkgId) { const g = this.state.games.find(x => x.id === gameId); if (g) { g.packages = g.packages.filter(p => p.id !== pkgId); await this.saveStoreRemote("Paquete eliminado."); this.renderAdmin(); } },
+
+  async addPackage(gameId, mode = "manual") {
+    const g = this.state.games.find(x => x.id === gameId);
+    if (!g) return;
+    if (mode === "auto") {
+      if (!Array.isArray(g.autoPackages)) g.autoPackages = [];
+      g.autoPackages.push({
+        id: "apkg_" + Date.now(), name: "Nuevo Paquete Automático", priceUsd: 2.00,
+        image: g.image, g2bulkGameCode: "", g2bulkCatalogueId: ""
+      });
+      await this.saveStoreRemote("Paquete automático agregado.");
+    } else {
+      g.packages.push({ id: "pkg_" + Date.now(), name: "Nuevo Paquete", priceUsd: 2.00, image: g.image });
+      await this.saveStoreRemote("Paquete manual agregado.");
+    }
+    this.renderAdmin();
+  },
+
+  async updatePackage(gameId, pkgId, field, value, mode = "manual") {
+    const g = this.state.games.find(x => x.id === gameId);
+    const list = mode === "auto" ? (g?.autoPackages || []) : (g?.packages || []);
+    const p = list.find(x => x.id === pkgId);
+    if (p) { p[field] = value; await this.saveStoreRemote(); }
+  },
+
+  async deletePackage(gameId, pkgId, mode = "manual") {
+    const g = this.state.games.find(x => x.id === gameId);
+    if (!g) return;
+    if (mode === "auto") {
+      g.autoPackages = (g.autoPackages || []).filter(p => p.id !== pkgId);
+      await this.saveStoreRemote("Paquete automático eliminado.");
+    } else {
+      g.packages = g.packages.filter(p => p.id !== pkgId);
+      await this.saveStoreRemote("Paquete manual eliminado.");
+    }
+    this.renderAdmin();
+  },
+
   async addPayment() { this.state.payments.push({ id: "pay_" + Date.now(), name: "Nuevo Método", currency: "USD", details: "Datos de pago", active: true }); await this.saveStoreRemote("Método agregado."); this.renderAdmin(); },
   async updatePayment(id, field, value) { const m = this.state.payments.find(x => x.id === id); if (m) { m[field] = value; await this.saveStoreRemote(); } },
-  async deletePayment(id) { this.state.payments = this.state.payments.filter(x => x.id !== id); await this.saveStoreRemote("Método eliminado."); this.renderAdmin(); },
+  async deletePayment(id) { this.state.payments = this.state.payments.filter(p => p.id !== id); await this.saveStoreRemote("Método eliminado."); this.renderAdmin(); },
   async updateOrderStatus(orderId, status) {
     try { await this.api(`admin/orders/${orderId}`, { method: "PATCH", token: this.adminToken, body: { status } }); this.toast(`Pedido → ${status}`); } catch (err) { this.toast(err.message); }
   },
