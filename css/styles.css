@@ -1915,3 +1915,70 @@ body {
   font-size: 2rem;
 }
 
+/* Selector de modalidad de recarga (Automática vs Administrador) */
+.recharge-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.recharge-mode-card {
+  text-align: left;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.03);
+  color: inherit;
+  cursor: pointer;
+  transition: border-color 0.2s ease, background 0.2s ease, transform 0.15s ease;
+}
+
+.recharge-mode-card:hover:not(.disabled) {
+  border-color: rgba(0, 229, 255, 0.45);
+  background: rgba(0, 229, 255, 0.06);
+  transform: translateY(-1px);
+}
+
+.recharge-mode-card.selected {
+  border-color: var(--accent);
+  background: rgba(0, 229, 255, 0.12);
+  box-shadow: 0 0 0 1px rgba(0, 229, 255, 0.35);
+}
+
+.recharge-mode-card.disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  border-color: rgba(255, 77, 109, 0.28);
+}
+
+.recharge-mode-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.recharge-mode-title {
+  font-weight: 700;
+  font-size: 0.95rem;
+}
+
+.recharge-mode-desc {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: rgba(226, 232, 240, 0.78);
+}
+
+.mode-off-pill {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(255, 77, 109, 0.16);
+  color: #ff859b;
+  border: 1px solid rgba(255, 77, 109, 0.35);
+}
